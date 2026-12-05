@@ -2,13 +2,14 @@
 android:
   manifest:
     package: br.com.felipemayer.flounder
-    version_code: 21
-    version_name: "0.2.1"
+    version_code: 2002
+    version_name: "0.2.2"
     sdk:
       min_sdk_version: 26
       target_sdk_version: 33
     uses_permission:
       - name: android.permission.INTERNET
+      - name: android.permission.REQUEST_INSTALL_PACKAGES
     application:
       label: Flounder
       theme: "@android:style/Theme.DeviceDefault.Light.NoActionBar"

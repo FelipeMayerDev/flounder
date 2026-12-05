@@ -147,7 +147,7 @@ impl Form {
             amount: parse_money(&self.amount)?,
             date: Date::parse(&self.date)?,
             kind: self.kind,
-            category: if self.kind == Kind::Income { Category::Salary } else { self.category },
+            category: if self.kind == Kind::Income && self.category != Category::Reserve { Category::Salary } else { self.category },
             owner: if shared { self.owner } else if self.id == 0 { me } else { self.owner },
             shared,
             card: if self.kind == Kind::Income { None } else { self.card },
@@ -1074,10 +1074,19 @@ impl App {
                         w::caption(ui, "Compra no cartão: o pagamento é feito pela fatura.");
                     }
                 }
+                if f.kind == Kind::Income {
+                    let mut withdrawal = f.category == Category::Reserve;
+                    if ui.checkbox(&mut withdrawal, "Retirada da reserva").changed() {
+                        f.category = if withdrawal { Category::Reserve } else { Category::Salary };
+                    }
+                    if withdrawal {
+                        ui.checkbox(&mut f.paid, "Já recebi");
+                    }
+                }
                 if f.card.is_none() && f.connected.is_none() {
                     ui.add_space(w::GROUP_GAP);
                     ui.checkbox(&mut f.recurring, "Conta fixa (repete todo mês)")
-                        .on_hover_text("Aluguel, luz, internet… aparece como previsão nos meses que ainda não têm essa conta.");
+                        .on_hover_text("Aluguel, luz, internet… entram automaticamente a cada mês com o último valor, que você pode editar.");
                     if f.kind == Kind::Expense && split_installment(&f.desc).is_none() {
                         ui.checkbox(&mut f.parcelar, if f.id == 0 { "Parcelar em vários meses" } else { "Marcar como parcela de uma compra" })
                             .on_hover_text("O valor informado é o de cada parcela; os próximos meses recebem as demais.");

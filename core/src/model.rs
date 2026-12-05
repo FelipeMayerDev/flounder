@@ -670,7 +670,7 @@ impl Data {
         let months = [m.add(-2), m.add(-1), m];
         let mut income = [0 as Cents; 2];
         for e in &self.entries {
-            if e.kind == Kind::Income && months.contains(&Month::of(e.date)) {
+            if e.kind == Kind::Income && e.category != Category::Reserve && months.contains(&Month::of(e.date)) {
                 income[e.owner.idx()] += e.amount;
             }
         }
@@ -729,7 +729,7 @@ impl Data {
         let mut cats: Vec<(Category, Cents)> = Vec::new();
         for e in self.in_month(m) {
             if e.kind == Kind::Income {
-                if e.owner == self.me {
+                if e.owner == self.me && e.category != Category::Reserve {
                     s.income += e.amount;
                 }
                 continue;
@@ -805,7 +805,7 @@ impl Data {
         s.to_pay = s.bills.iter().filter(|b| b.status != Status::Paid).map(|b| b.amount).sum();
         s.paid_count = s.bills.iter().filter(|b| b.status == Status::Paid).count();
         s.overdue_count = s.bills.iter().filter(|b| b.status == Status::Overdue).count();
-        s.reserve = self.reserve_start + self.deposits(mode).filter(|e| Month::of(e.date) <= m).map(|e| e.amount).sum::<Cents>();
+        s.reserve = self.reserve_start + self.reserve_movements(mode).filter(|(e, _)| Month::of(e.date) <= m).map(|(_, amount)| amount).sum::<Cents>();
         s
     }
 
@@ -825,11 +825,15 @@ impl Data {
         shared.chain(settled).sum()
     }
 
-    /// Aportes pagos na categoria Reserva: do domicílio (casal) ou só de quem usa o app (individual).
-    pub fn deposits(&self, mode: Mode) -> impl Iterator<Item = &Entry> {
+    fn reserve_movements(&self, mode: Mode) -> impl Iterator<Item = (&Entry, Cents)> {
         self.entries.iter().filter(move |e| {
-            e.category == Category::Reserve && e.kind == Kind::Expense && e.paid && (mode == Mode::Couple || e.owner == self.me)
-        })
+            e.category == Category::Reserve && e.paid && (mode == Mode::Couple || e.owner == self.me)
+        }).map(|e| (e, if e.kind == Kind::Expense { e.amount } else { -e.amount }))
+    }
+
+    /// Aportes pagos na categoria Reserva.
+    pub fn deposits(&self, mode: Mode) -> impl Iterator<Item = &Entry> {
+        self.reserve_movements(mode).filter(|(e, _)| e.kind == Kind::Expense).map(|(e, _)| e)
     }
 
     /// Aportes por mês, de `m - n + 1` até `m`.
@@ -837,9 +841,9 @@ impl Data {
         (1 - n..=0).map(|k| m.add(k)).map(|k| (k, self.deposits(mode).filter(|e| Month::of(e.date) == k).map(|e| e.amount).sum())).collect()
     }
 
-    /// Média dos aportes dos últimos 3 meses (até `m`, inclusive).
+    /// Média da movimentação líquida da reserva nos últimos 3 meses.
     pub fn reserve_pace(&self, m: Month, mode: Mode) -> Cents {
-        self.monthly_deposits(m, mode, 3).iter().map(|d| d.1).sum::<Cents>() / 3
+        self.reserve_movements(mode).filter(|(e, _)| (m.add(-2)..=m).contains(&Month::of(e.date))).map(|(_, amount)| amount).sum::<Cents>() / 3
     }
 
     /// Grava com id local ("local-N") e devolve o id.
@@ -1221,6 +1225,25 @@ mod tests {
         assert_eq!(d.summary(NOV, Mode::Individual).settlement, 0);
         d.settlements.retain(|s| s.id != id);
         assert_eq!(d.house_balance(NOV), 34_999);
+    }
+
+    #[test]
+    fn paid_withdrawals_reduce_the_reserve_without_counting_as_income() {
+        let mut data = Data::empty();
+        data.reserve_start = 30_000;
+        let withdrawal = Entry {
+            id: 0, desc: "Resgate".into(), amount: 7_500, date: NOV.day(10),
+            kind: Kind::Income, category: Category::Reserve, owner: Person::B,
+            shared: false, card: None, connected: None, imported: false, paid: true, recurring: false,
+        };
+        data.upsert(withdrawal.clone());
+        data.upsert(Entry { paid: false, ..withdrawal });
+        assert_eq!(data.summary(NOV.add(-1), Mode::Couple).reserve, 30_000);
+        assert_eq!(data.summary(NOV, Mode::Individual).reserve, 30_000);
+        assert_eq!(data.summary(NOV, Mode::Couple).reserve, 22_500);
+        assert_eq!(data.reserve_pace(NOV, Mode::Couple), -2_500);
+        data.me = Person::B;
+        assert_eq!(data.summary(NOV, Mode::Individual).income, 0);
     }
 
     #[test]

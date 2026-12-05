@@ -7,7 +7,7 @@ use egui_phosphor::regular as icon;
 use flounder::model::{Category, Entry, Kind, Month};
 use flounder::widgets as w;
 
-use crate::app::MobileApp;
+use crate::app::{MobileApp, Sheet, Tab};
 use crate::theme;
 
 /// Estado da folha de lançamento (novo ou editando uma entrada existente).
@@ -30,7 +30,7 @@ pub struct Folha {
     pub owner: Option<flounder::model::Person>,
     /// Veio da importação do banco; preservado na edição (a folha não mexe nele).
     pub imported: bool,
-    /// Conta fixa que repete todo mês; preservado na edição (a folha não mexe nele).
+    /// Lançamento mensal usado nas previsões.
     pub recurring: bool,
     pub tried: bool,
     pub confirmar_exclusao: bool,
@@ -38,62 +38,32 @@ pub struct Folha {
 
 /// Abre a folha preenchida com os campos de uma entrada existente (toque na linha do Fluxo).
 pub fn folha_editar(app: &mut MobileApp, id: u32) {
-    let folha = if app.demo {
-        // Mock: procura o dia junto (o mock guarda o dia no DiaFluxo, não na entrada).
-        let Some((dia, e)) = app.dados.fluxo.iter().find_map(|d| {
-            d.entradas.iter().find(|e| e.id == id).map(|e| (d.dia, e))
-        }) else {
-            return;
-        };
-        Folha {
-            id: e.id,
-            // Centavos com sinal: receita entra positivo, despesa negativo.
-            tipo_despesa: e.centavos < 0,
-            desc: e.desc.clone(),
-            valor: crate::app::fmt_money(e.centavos.abs()),
-            dia: dia.to_string(),
-            categoria: Some(e.categoria),
-            shared: e.shared,
-            paga: e.paid,
-            connected_id: cartao_conectado(app, e.card.as_deref()),
-            card_manual: None,
-            owner: Some(if e.membro == 1 { flounder::model::Person::B } else { flounder::model::Person::A }),
-            imported: false,
-            recurring: false,
-            tried: false,
-            confirmar_exclusao: false,
-        }
-    } else {
-        let Some(e) = app.data.entry(id) else { return };
-        Folha {
-            id: e.id,
-            tipo_despesa: e.kind == Kind::Expense,
-            desc: e.desc.clone(),
-            valor: crate::app::fmt_money(e.amount),
-            dia: e.date.d.to_string(),
-            categoria: Some(e.category),
-            shared: e.shared,
-            paga: e.paid,
-            connected_id: e.connected.clone(),
-            card_manual: e.card,
-            owner: Some(e.owner),
-            imported: e.imported,
-            recurring: e.recurring,
-            tried: false,
-            confirmar_exclusao: false,
-        }
-    };
-    app.sheet = Some(crate::app::Sheet::Lancamento(folha));
+    let Some(e) = app.data.entry(id) else { return };
+    app.sheet = Some(Sheet::Lancamento(folha_da_entrada(e)));
 }
 
-/// Id do cartão conectado pela instituição (o mock guarda só o nome do banco).
-fn cartao_conectado(app: &MobileApp, instituicao: Option<&str>) -> Option<String> {
-    let instituicao = instituicao?;
-    app.connected_cards
-        .as_ref()?
-        .iter()
-        .find(|c| c.institution == instituicao)
-        .map(|c| c.id.clone())
+pub(super) fn folha_prevista(app: &mut MobileApp, entrada: &Entry) {
+    app.sheet = Some(Sheet::Lancamento(folha_da_entrada(entrada)));
+}
+
+fn folha_da_entrada(e: &Entry) -> Folha {
+    Folha {
+        id: e.id,
+        tipo_despesa: e.kind == Kind::Expense,
+        desc: e.desc.clone(),
+        valor: crate::app::fmt_money(e.amount),
+        dia: e.date.d.to_string(),
+        categoria: Some(e.category),
+        shared: e.shared,
+        paga: e.paid,
+        connected_id: e.connected.clone(),
+        card_manual: e.card,
+        owner: Some(e.owner),
+        imported: e.imported,
+        recurring: e.recurring,
+        tried: false,
+        confirmar_exclusao: false,
+    }
 }
 
 pub fn folha(ui: &mut egui::Ui, app: &mut MobileApp, folha: &Folha) {
@@ -115,6 +85,7 @@ pub fn folha(ui: &mut egui::Ui, app: &mut MobileApp, folha: &Folha) {
     let mut categoria = folha.categoria;
     let mut shared = folha.shared;
     let mut paga = folha.paga;
+    let mut recurring = folha.recurring;
     let mut connected_id = folha.connected_id.clone();
     ui.horizontal(|ui| {
         let largura = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
@@ -137,6 +108,7 @@ pub fn folha(ui: &mut egui::Ui, app: &mut MobileApp, folha: &Folha) {
                 .clicked()
             {
                 tipo_despesa = despesa;
+                categoria = if despesa { None } else { Some(Category::Salary) };
                 if !despesa {
                     // Receita não é compra: nada de cartão.
                     connected_id = None;
@@ -150,12 +122,13 @@ pub fn folha(ui: &mut egui::Ui, app: &mut MobileApp, folha: &Folha) {
     let mut valor = folha.valor.clone();
     let mut dia = folha.dia.clone();
     let ultimo_dia = Month { y: app.y, m: app.m.into() }.days();
-    theme::campo(ui, "Descrição", &mut desc, "Ex.: Conta de luz", false);
+    let exemplo = if tipo_despesa { "Ex.: Conta de luz" } else { "Ex.: Salário" };
+    theme::campo(ui, "Descrição", &mut desc, exemplo, false);
     theme::campo(ui, "Valor", &mut valor, "0,00", true);
     theme::campo(ui, "Dia do mês", &mut dia, &format!("1 a {ultimo_dia}"), false);
 
+    selecionar_categoria(ui, &mut categoria, &c);
     if tipo_despesa {
-        selecionar_categoria(ui, &mut categoria, &c);
         ui.add_space(8.0);
         if ui.checkbox(&mut shared, "Despesa da casa (compartilhada)").changed() && shared {
             connected_id = None;
@@ -201,9 +174,14 @@ pub fn folha(ui: &mut egui::Ui, app: &mut MobileApp, folha: &Folha) {
                     .font(w::regular(12.0))
                     .color(c.muted),
             );
-        } else {
+        } else if folha.card_manual.is_none() {
             ui.checkbox(&mut paga, "Já está paga");
         }
+    } else {
+        ui.checkbox(&mut paga, if categoria == Some(Category::Reserve) { "Resgate recebido" } else { "Já recebi" });
+    }
+    if connected_id.is_none() && (!tipo_despesa || folha.card_manual.is_none()) {
+        ui.checkbox(&mut recurring, "Recorrente mensal");
     }
     if let Some(crate::app::Sheet::Lancamento(f)) = app.sheet.as_mut() {
         f.desc = desc.clone();
@@ -213,6 +191,7 @@ pub fn folha(ui: &mut egui::Ui, app: &mut MobileApp, folha: &Folha) {
         f.categoria = categoria;
         f.shared = shared;
         f.paga = paga;
+        f.recurring = recurring;
         f.connected_id = connected_id.clone();
     }
     if folha.tried && let Err(erro) = validar(&desc, &valor, &dia, ultimo_dia) {
@@ -339,7 +318,7 @@ fn salvar(app: &mut MobileApp) {
     // Compra no cartão conectado (só despesa): entra na fatura, nunca "paga" direto.
     let connected = if folha.tipo_despesa { folha.connected_id.clone() } else { None };
     // Conta fixa não convive com compra de cartão (o pagamento é a fatura).
-    let fixa = folha.recurring && folha.card_manual.is_none() && connected.is_none();
+    let fixa = folha.recurring && (!folha.tipo_despesa || folha.card_manual.is_none()) && connected.is_none();
     let entrada = Entry {
         id: folha.id,
         desc: folha.desc.trim().to_owned(),
@@ -357,5 +336,7 @@ fn salvar(app: &mut MobileApp) {
     };
     app.sheet = None;
     app.salvar_entrada(entrada);
-    app.tab = crate::app::Tab::Fluxo;
+    if !fixa || !matches!(app.tab, Tab::Casa) {
+        app.tab = Tab::Fluxo;
+    }
 }

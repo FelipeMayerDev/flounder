@@ -14,19 +14,8 @@ use crate::theme;
 
 pub fn show(ui: &mut egui::Ui, app: &mut MobileApp) {
     let c = theme::cores();
-    if app.demo {
-        theme::card(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(egui::RichText::new("Consultor").font(w::bold(16.0)).color(c.ink));
-            w::caption(ui, "Conecte sua conta para conversar sobre seus gastos e gerar análises.");
-            ui.add_space(10.0);
-            if w::primary_button(ui, "Conectar conta").clicked() {
-                app.demo = false;
-            }
-        });
-        return;
-    }
-    let (nome, outro) = (nome_membro(app, app.eu), nome_membro(app, 1 - app.eu));
+    let nome = app.nome_membro(app.eu).to_owned();
+    let outro = app.nome_membro(1 - app.eu).to_owned();
     let tab = app.agent.tab;
     let ocupado = app.agent.waiting_analysis || app.agent.reports.as_ref().is_some_and(|r| r.busy);
     let subject = if tab == Tab::Mine { app.eu as u8 } else { 2 };
@@ -120,8 +109,8 @@ pub fn show(ui: &mut egui::Ui, app: &mut MobileApp) {
                 } else if subject == app.eu as u8 {
                     "Sua análise".to_owned()
                 } else {
-                    // Rótulo com o nome de quem é a análise ("Análise de Larissa") em vez de "do parceiro".
-                    format!("Análise de {}", nome_membro(app, subject as usize))
+                    // Rótulo com o nome de quem é a análise em vez de "do parceiro".
+                    format!("Análise de {}", app.nome_membro(subject as usize))
                 };
                 ui.label(egui::RichText::new(rotulo).font(w::semibold(14.0)).color(c.ink));
                 ui.add_space(6.0);
@@ -272,16 +261,6 @@ pub fn show(ui: &mut egui::Ui, app: &mut MobileApp) {
     }
 }
 
-/// Nome do membro pela posição: dados reais do backend, com fallback para o mock
-/// na demonstração (o `data` vazio deixaria "Análises de  e do casal").
-fn nome_membro(app: &MobileApp, pos: usize) -> String {
-    let nome = app.data.names.get(pos).map(|s| s.trim()).unwrap_or("");
-    if nome.is_empty() {
-        crate::mock::MEMBROS.get(pos).map(|(n, _)| *n).unwrap_or("Parceiro").to_owned()
-    } else {
-        nome.to_owned()
-    }
-}
 
 /// "2026-08-01" → "01/08" (ISO cru é feio no celular); fora do formato, devolve o texto como veio.
 fn dia_mes(iso: &str) -> String {

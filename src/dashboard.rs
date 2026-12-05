@@ -719,7 +719,7 @@ fn cards_block(app: &mut App, s: &Summary, ui: &mut Ui, art: bool) {
 pub(crate) fn connected_face(card: &crate::connected::ConnectedCard, month: Month) -> CardFace {
     let bill = card.bills.iter().find(|bill| bill.due.starts_with(&format!("{:04}-{:02}-", month.y, month.m)));
     let value = bill.map(|b| connected_money(b.total, &b.currency)).unwrap_or_else(|| connected_money(card.balance, &card.currency));
-    let due = bill.map(|b| b.due.as_str()).or(card.due.as_deref());
+    let due = card.due_for_month(month);
     let color = Color32::from_rgb(card.color[0], card.color[1], card.color[2]);
     let color = if color.r() as u32 * 299 + color.g() as u32 * 587 + color.b() as u32 * 114 > 145_000 { color.gamma_multiply(0.6) } else { color };
     let number = card.last_four.as_ref().map(|n| format!("•••• {n}")).unwrap_or_else(|| "Final não informado".into());
@@ -728,7 +728,7 @@ pub(crate) fn connected_face(card: &crate::connected::ConnectedCard, month: Mont
     let available = format!("limite livre {}", connected_money(card.available, &card.currency));
     CardFace {
         title: card.institution.clone(), status: if bill.is_some() { "Fatura".into() } else { "Saldo".into() }, number: number.clone(),
-        due: due.map(|d| format!("vence {}", short_iso(d))).unwrap_or_else(|| "Venc. não informado".into()),
+        due: due.map(|d| format!("vence {}", d.short())).unwrap_or_else(|| "Venc. não informado".into()),
         footer: brand.into(), amount: value.clone(), available: available.clone(), colors: (color.gamma_multiply(0.65), color),
         accessible: format!("Ver cartão {} · {brand} · {number} · {label}: {value} · {available}", card.institution),
     }

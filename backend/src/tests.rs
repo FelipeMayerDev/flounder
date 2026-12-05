@@ -19,6 +19,8 @@ struct Mock {
     pending: AtomicBool,
     /// Inclui uma fatura antiga (de mês anterior) em `/bills`.
     old_bill: AtomicBool,
+    pix_fixture: AtomicBool,
+    reconcile_pix: AtomicBool,
     options: Mutex<Vec<Value>>,
 }
 
@@ -102,11 +104,38 @@ async fn mock(State(state): State<Arc<Mock>>, request: Request) -> Response {
             }
             json!({"results": results, "page": 1, "total": results.len(), "totalPages": 1})
         }
-        "/v2/transactions" if query["accountId"].contains("-item-") => transactions(
-            &query["accountId"],
-            query.get("after").map(String::as_str),
-            state.pending.load(Ordering::SeqCst),
-        ),
+        "/v2/transactions" if query["accountId"].contains("-item-") => {
+            let account = &query["accountId"];
+            let after = query.get("after").map(String::as_str);
+            let mut page = transactions(account, after, state.pending.load(Ordering::SeqCst));
+            if after.is_none() && state.pix_fixture.load(Ordering::SeqCst) {
+                let bank = account.starts_with("bank-");
+                let mut pix = json!({
+                    "id": format!("pix-{account}"), "amount": if bank { -100 } else { 110 },
+                    "description": if bank { "Pix enviado" } else { "Pix no crédito" },
+                    "type": "DEBIT", "date": day(1), "currencyCode": "BRL",
+                    "categoryId": "05000000", "status": "POSTED"
+                });
+                if state.reconcile_pix.load(Ordering::SeqCst) {
+                    pix["paymentData"] = json!({"paymentMethod": "PIX", "referenceNumber": "E123456-pix"});
+                }
+                let rows = page["results"].as_array_mut().unwrap();
+                rows.push(pix);
+                if bank {
+                    let mut redemption = json!({
+                        "id": format!("reserve-{account}"), "amount": 75, "description": "Resgate",
+                        "type": "CREDIT", "date": day(1), "currencyCode": "BRL", "status": "POSTED"
+                    });
+                    if state.reconcile_pix.load(Ordering::SeqCst) {
+                        redemption["operationType"] = json!("RESGATE_APLIC_FINANCEIRA");
+                    } else {
+                        redemption["categoryId"] = json!("03050000");
+                    }
+                    rows.push(redemption);
+                }
+            }
+            page
+        }
         "/v2/transactions" => {
             state.transactions.fetch_add(1, Ordering::SeqCst);
             json!({"results": [{"id": "transaction-one", "amount": -123.45, "creditCardMetadata": {"installmentNumber": 2}}], "next": null, "query": query})
@@ -880,6 +909,65 @@ async fn foreign_household(db: &tokio_postgres::Client) -> String {
     .await
     .unwrap()
     .get(0)
+}
+
+#[tokio::test]
+async fn resync_reconciles_credit_pix_and_imports_previous_redemptions() {
+    with_database(|database, db| async move {
+        let (api, upstream, _upstream_server) = setup_with(database, None).await;
+        upstream.pix_fixture.store(true, Ordering::SeqCst);
+        assert_eq!(load_item(&api, "item-two", TOKEN_2).await, StatusCode::OK);
+        let before = api_state(&api, TOKEN_2).await;
+        assert_eq!(before.entries.iter().filter(|e| e.description.starts_with("Pix")).count(), 2);
+        assert!(before.entries.iter().all(|e| e.description != "Resgate"));
+
+        upstream.reconcile_pix.store(true, Ordering::SeqCst);
+        for _ in 0..2 {
+            assert_eq!(load_item(&api, "item-two", TOKEN_2).await, StatusCode::OK);
+            let after = api_state(&api, TOKEN_2).await;
+            let pix: Vec<_> = after.entries.iter().filter(|e| e.description.starts_with("Pix")).collect();
+            assert_eq!(pix.len(), 1);
+            assert_eq!((pix[0].owner, pix[0].amount_cents), (1, 11000));
+            assert!(pix[0].card.is_some());
+            let withdrawal = after.entries.iter().find(|e| e.description == "Resgate").unwrap();
+            assert_eq!((withdrawal.kind.as_str(), withdrawal.category.as_str(), withdrawal.amount_cents),
+                ("income", "reserve", 7500));
+        }
+        let pix_count: i64 = db.query_one(
+            "SELECT count(*) FROM bank_transactions WHERE pix_reference = 'E123456-pix'", &[],
+        ).await.unwrap().get(0);
+        assert_eq!(pix_count, 2);
+    }).await;
+}
+
+#[tokio::test]
+async fn state_creates_the_current_recurring_expense_once_and_preserves_edits() {
+    with_database(|database, db| async move {
+        let (api, _, _) = setup_with(database, None).await;
+        let http = reqwest::Client::new();
+        let (previous, current): (String, String) = {
+            let row = db.query_one("SELECT
+                to_char(date_trunc('month', now() AT TIME ZONE 'America/Sao_Paulo') - interval '1 day', 'YYYY-MM-DD'),
+                to_char(date_trunc('month', now() AT TIME ZONE 'America/Sao_Paulo'), 'YYYY-MM')", &[]).await.unwrap();
+            (row.get(0), row.get(1))
+        };
+        let response = send(http.post(format!("{}/api/entries", api.url)), TOKEN_1, json!({
+            "description": "Luz", "amount_cents": 10000, "date": previous, "kind": "expense",
+            "category": "utilities", "shared": true, "owner": 1, "paid": true, "recurring": true
+        })).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let snapshot = api_state(&api, TOKEN_2).await;
+        assert_eq!(snapshot.entries.len(), 2);
+        let mut expense = snapshot.entries.into_iter().find(|e| e.date.starts_with(&current)).unwrap();
+        assert_eq!((expense.owner, expense.amount_cents, expense.paid, expense.shared), (1, 10000, false, true));
+        expense.amount_cents = 12000;
+        let url = format!("{}/api/entries/{}", api.url, expense.id);
+        let response = send(http.put(&url), TOKEN_1, serde_json::to_value(&expense).unwrap()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(api_state(&api, TOKEN_2).await.entries[1], expense);
+        assert_eq!(http.delete(url).bearer_auth(TOKEN_1).send().await.unwrap().status(), StatusCode::NO_CONTENT);
+        assert_eq!(api_state(&api, TOKEN_2).await.entries.len(), 1);
+    }).await;
 }
 
 #[tokio::test]
@@ -1766,17 +1854,17 @@ async fn tools_warn_when_the_budget_bursts_and_close_the_month() {
             .await
         }
         // Dentro do limite: sem aviso.
-        let resultado = criar(&db, "client-1", 0, "Feira", 8000, "2026-11-10").await.unwrap();
+        let resultado = criar(&db, "client-1", 0, "Feira", 8000, "2020-11-10").await.unwrap();
         assert!(resultado.result.get("orcamento").is_none(), "{}", resultado.result);
         let feira = resultado.result["criado"]["id"].as_str().unwrap().to_owned();
         // Estourou: o resultado traz o total do DOMICÍLIO contra o limite.
-        let resultado = criar(&db, "client-1", 0, "Mercado", 5000, "2026-11-12").await.unwrap();
+        let resultado = criar(&db, "client-1", 0, "Mercado", 5000, "2020-11-12").await.unwrap();
         assert_eq!(
             resultado.result["orcamento"],
             json!({"categoria": "groceries", "gasto_casal_cents": 13000, "limite_cents": 10000})
         );
         // O gasto do parceiro também conta no total do casal.
-        let resultado = criar(&db, "client-2", 1, "Padaria", 3000, "2026-11-13").await.unwrap();
+        let resultado = criar(&db, "client-2", 1, "Padaria", 3000, "2020-11-13").await.unwrap();
         assert_eq!(resultado.result["orcamento"]["gasto_casal_cents"], json!(16000));
         let padaria = resultado.result["criado"]["id"].as_str().unwrap().to_owned();
         // Editar para um valor que mantém o estouro segue avisando.
@@ -2000,6 +2088,8 @@ async fn releases_publish_the_index_and_serve_the_packages() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("Flounder-0.2.1-x86_64.AppImage"), b"APPIMAGE-NOVA").unwrap();
     std::fs::write(dir.join("flounder-0.2.0-windows-x86_64.exe"), b"velho").unwrap();
+    std::fs::write(dir.join("Flounder-0.3.0-arm64.apk"), b"ARM64").unwrap();
+    std::fs::write(dir.join("Flounder-0.2.9-x86_64.apk"), b"X86_64").unwrap();
     let state = Arc::new(Mock::default());
     let upstream = spawn(Router::new().fallback(mock).with_state(state.clone())).await;
     let config = Config {
@@ -2032,6 +2122,18 @@ async fn releases_publish_the_index_and_serve_the_packages() {
     assert_eq!(assets[0]["name"], "Flounder-0.2.1-x86_64.AppImage");
     assert_eq!(assets[0]["browser_download_url"], "/releases/Flounder-0.2.1-x86_64.AppImage");
     assert_eq!(assets[0]["size"], 13);
+    for (abi, version) in [("arm64", "0.3.0"), ("x86_64", "0.2.9")] {
+        let index: Value = http
+            .get(format!("{}/releases/latest?platform=android-{abi}", api.url))
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(index["tag_name"], format!("v{version}"));
+        assert_eq!(index["assets"].as_array().unwrap().len(), 1);
+        assert_eq!(index["assets"][0]["name"], format!("Flounder-{version}-{abi}.apk"));
+    }
+    let apk = http.get(format!("{}/releases/Flounder-0.2.9-x86_64.apk", api.url))
+        .send().await.unwrap().error_for_status().unwrap();
+    assert_eq!(apk.headers()["content-type"], "application/vnd.android.package-archive");
+    assert_eq!(apk.bytes().await.unwrap().as_ref(), b"X86_64");
     // Download do pacote.
     let pacote = http
         .get(format!("{}/releases/Flounder-0.2.1-x86_64.AppImage", api.url))

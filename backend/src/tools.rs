@@ -150,7 +150,7 @@ pub(super) fn schemas() -> Value {
         ),
         tool(
             "copiar_mes_anterior",
-            "Copia os lançamentos manuais (sem cartão) do mês anterior para o mês informado, como o botão \"Copiar do mês anterior\" do app: mesmos dias, valores e donos, já como não pagos. Os que já existirem no mês alvo (mesma descrição, valor e dono) são pulados.",
+            "Copia os lançamentos manuais (sem cartão) do mês anterior para o mês informado, com os mesmos dias, valores e donos, já como não pagos. Os que já existirem no mês alvo (mesma descrição, valor e dono) são pulados.",
             json!({
                 "mes": {"type": "string", "description": "Mês alvo da cópia, no formato AAAA-MM."},
             }),
@@ -597,7 +597,7 @@ async fn alternar_rateio(db: &Client, user: User, args: &Value) -> Result<Outcom
     ))
 }
 
-/// Mesma cópia do app (`Data::copy_previous` com `only = None`, como o celular faz): manuais
+/// Cópia explícita pelo assistente: lançamentos manuais
 /// (sem cartão e sem vínculo com o banco) do mês anterior viram não pagos no mesmo dia, e os
 /// que já existem no mês alvo (mesma descrição, valor e dono) ficam de fora. Núcleo da
 /// ferramenta e da rotina "fechar o mês"; devolve (criados, pulados).

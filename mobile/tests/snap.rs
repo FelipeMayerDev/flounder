@@ -1,9 +1,10 @@
 //! Capturas das telas do mobile (`cargo test -p flounder-mobile --test snap -- --ignored`).
-//! As telas de conteúdo usam o modo demonstração; o Consultor usa análises falsas.
+//! As telas usam dados de teste, incluindo análises sintéticas no Consultor.
 
 use egui_kittest::Harness;
 use flounder::api::{AssistantReport, AssistantReports};
-use flounder::model::Person;
+use flounder::model::Data;
+use flounder::backend::Worker;
 use flounder_mobile::app::{Conexao, MobileApp, Tab};
 
 fn shot(app: MobileApp, name: &str, dir: &std::path::Path) {
@@ -20,26 +21,30 @@ fn shot(app: MobileApp, name: &str, dir: &std::path::Path) {
     hs.render().unwrap().save(dir.join(format!("{name}.png"))).unwrap();
 }
 
-fn demo() -> MobileApp {
-    let mut app = MobileApp::load(None);
-    app.demo = true;
-    app.atualizar_mes();
-    app
-}
-
 fn conectado() -> MobileApp {
     let mut app = MobileApp::load(None);
+    let (tx, _) = std::sync::mpsc::channel();
+    let (_, rx) = std::sync::mpsc::channel();
     app.sessao = Some(Conexao {
         me: Some("client-1".into()),
-        token: "token-teste".into(),
-        members: Vec::new(),
         loaded: true,
-        worker: None,
-        offline: None,
+        worker: Some(Worker { client: "client-1".into(), tx, rx, pending: 0 }),
+        ..Default::default()
     });
-    app.data.names = ["Felipe".into(), "Larissa".into()];
-    app.data.me = Person::A;
-    app.eu = 0;
+    app.data = Data::demo();
+    app.connected_cards = Some(vec![serde_json::from_value(serde_json::json!({
+        "id": "cartao-teste",
+        "item_id": "conta-teste",
+        "name": "Cartão de teste",
+        "institution": "Banco Exemplo",
+        "color": [130, 10, 209],
+        "currency": "BRL",
+        "due": "2026-11-12",
+        "limit": 1000000,
+        "available": 530000,
+        "bills": [{"due": "2026-11-12", "currency": "BRL", "total": 179300, "paid": true}],
+        "bills_available": true
+    })).unwrap()]);
     app.atualizar_mes();
     app
 }
@@ -55,8 +60,11 @@ fn capturas() {
         (Tab::Cartoes, "cartoes"),
         (Tab::Casa, "casa"),
     ] {
-        shot(MobileApp { tab, ..demo() }, nome, &dir);
+        let mut app = conectado();
+        app.tab = tab;
+        shot(app, nome, &dir);
     }
+    shot(MobileApp::load(None), "pareamento", &dir);
     // Consultor com análises falsas (habilitado, as três prontas).
     let mut app = conectado();
     app.tab = Tab::Consultor;
@@ -66,7 +74,7 @@ fn capturas() {
         reports: vec![
             AssistantReport {
                 subject: 0,
-                content: "Felipe, meu amigo, vou nadar reto: setembro piorou (R$ 6.907,96 contra R$ 5.142,78 de agosto), outubro melhorou (R$ 4.338,15), mas novembro já cravou R$ 6.335,92 em só 12 dias — pior começo do período 🐟".into(),
+                content: "Lucas, meu amigo, vou nadar reto: setembro piorou (R$ 6.907,96 contra R$ 5.142,78 de agosto), outubro melhorou (R$ 4.338,15), mas novembro já cravou R$ 6.335,92 em só 12 dias — pior começo do período 🐟".into(),
                 generated_at: "2026-11-12T22:39:17Z".into(),
                 period_start: "2026-08-01".into(),
                 period_end: "2026-11-12".into(),

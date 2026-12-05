@@ -7,7 +7,7 @@ use egui_phosphor::regular as icon;
 use flounder::widgets as w;
 
 use crate::app::{MobileApp, fmt_money};
-use crate::mock;
+use crate::view_model::Acao;
 use crate::theme::{self, Cores};
 
 pub fn show(ui: &mut egui::Ui, app: &mut MobileApp) {
@@ -18,6 +18,16 @@ pub fn show(ui: &mut egui::Ui, app: &mut MobileApp) {
         ui.add_space(2.0);
     }
     card_saldo(ui, app, &c);
+    if let Some((nome, saldo)) = &app.dados.reserva {
+        theme::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(nome).font(w::semibold(14.0)).color(c.ink));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    theme::money(ui, *saldo, 16.0, c.ink);
+                });
+            });
+        });
+    }
     if !app.dados.orcamentos.is_empty() {
         card_orcamentos(ui, app, &c);
     }
@@ -248,32 +258,26 @@ fn card_saldo(ui: &mut egui::Ui, app: &mut MobileApp, c: &Cores) {
 }
 
 /// Card "Contas a pagar": pendente do dia selecionado, tira de dias tocável e a lista
-/// das contas do dia com bolinha de pago (toque alterna; demo inverte localmente).
+/// das contas do dia com bolinha de pago.
 fn card_pagar(ui: &mut egui::Ui, app: &mut MobileApp, c: &Cores) {
-    // Dia selecionado na tira (lembra entre frames; padrão = destaque do mock).
+    // Dia selecionado na tira.
     let dia_id = ui.make_persistent_id("pagar-dia");
     let lembrado = ui.memory(|m| m.data.get_temp::<u8>(dia_id));
     let dia_sel = match lembrado {
         Some(d) if app.dados.pagar.dias.iter().any(|x| x.0 == d) => d,
         _ => app.dados.pagar.dia,
     };
-    // Contas do dia selecionado, com o índice original em `pagar.contas` (a demo
-    // inverte `paga` por índice). Cópias donas: o card muta `app` ao alternar,
-    // então não pode segurar empréstimo da view-model durante o desenho.
-    let contas_do_dia: Vec<(usize, String, i64, bool, mock::Acao)> = app
+    let contas_do_dia: Vec<(String, i64, bool, Acao)> = app
         .dados
         .pagar
         .contas
         .iter()
-        .enumerate()
-        .filter(|(_, ct)| ct.dia == dia_sel)
-        .map(|(i, ct)| (i, ct.label.clone(), ct.total_cents, ct.paga, ct.acao.clone()))
+        .filter(|ct| ct.dia == dia_sel)
+        .map(|ct| (ct.label.clone(), ct.total_cents, ct.paga, ct.acao.clone()))
         .collect();
     let tem_contas = !contas_do_dia.is_empty();
-    // Resumo do dia: total não pago, recalculado das contas do dia (a tira não se
-    // atualiza na demo, onde alternar é só local; sem contas, cai no total da tira).
     let pendente_dia = if tem_contas {
-        contas_do_dia.iter().filter(|ct| !ct.3).map(|ct| ct.2).sum::<i64>()
+        contas_do_dia.iter().filter(|ct| !ct.2).map(|ct| ct.1).sum::<i64>()
     } else {
         app.dados
             .pagar
@@ -287,51 +291,55 @@ fn card_pagar(ui: &mut egui::Ui, app: &mut MobileApp, c: &Cores) {
 
     theme::card(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        ui.with_layout(Layout::left_to_right(Align::TOP), |ui| {
-            ui.label(
-                egui::RichText::new(format!("Contas a pagar · dia {dia_sel}"))
-                    .font(w::bold(16.0))
-                    .color(c.ink),
+        ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+            w::art(ui, w::Art::SpiralCalendar, 40.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 0.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.label(
+                        egui::RichText::new(format!("Contas a pagar · dia {dia_sel}"))
+                            .font(w::bold(16.0))
+                            .color(c.ink),
+                    );
+                    theme::money(ui, pendente_dia, 28.0, if todo_pago { c.green } else { c.ink });
+                },
             );
-            w::art(ui, w::Art::SpiralCalendar, 46.0);
         });
-        ui.add_space(8.0);
-        // Resumo do dia: verde quando o dia já está todo pago.
-        theme::money(ui, pendente_dia, 28.0, if todo_pago { c.green } else { c.ink });
         if tem_contas {
-            ui.add_space(2.0);
             if todo_pago {
                 ui.label(egui::RichText::new("Tudo pago neste dia.").font(w::semibold(12.0)).color(c.green));
             } else {
                 ui.label(egui::RichText::new("Pendente neste dia").font(w::regular(12.0)).color(c.muted));
             }
         }
-        ui.add_space(16.0);
-
-        // Tira horizontal de dias; toque seleciona.
-        egui::ScrollArea::horizontal().id_salt("tira-pagar").show(ui, |ui| {
-            ui.set_min_height(60.0);
-            ui.horizontal(|ui| {
-                for (dia, _, total) in &app.dados.pagar.dias {
-                    if chip_dia(ui, *dia, *total, dia_sel, c).clicked() {
-                        ui.memory_mut(|m| m.data.insert_temp(dia_id, *dia));
+        if !app.dados.pagar.dias.is_empty() {
+            ui.add_space(6.0);
+            egui::ScrollArea::horizontal().id_salt("tira-pagar").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    for (dia, _, total) in &app.dados.pagar.dias {
+                        if chip_dia(ui, *dia, *total, dia_sel, c).clicked() {
+                            ui.memory_mut(|m| m.data.insert_temp(dia_id, *dia));
+                        }
                     }
-                    ui.add_space(8.0);
-                }
+                });
             });
-        });
-        ui.add_space(10.0);
+            ui.add_space(6.0);
+        }
 
         // Contas do dia selecionado; toque na bolinha alterna pago.
         if contas_do_dia.is_empty() {
             ui.label(egui::RichText::new("Nenhuma conta neste dia.").font(w::regular(12.0)).color(c.muted));
         } else {
-            for (idx, label, total_cents, paga, acao) in &contas_do_dia {
+            for (label, total_cents, paga, acao) in &contas_do_dia {
                 ui.horizontal(|ui| {
-                    let bolinha = theme::bolinha_check(ui, *paga, c.green);
-                    if bolinha.clicked() {
-                        alternar_conta(app, *idx, acao);
-                    }
+                    ui.add_enabled_ui(!matches!(acao, Acao::Nenhuma), |ui| {
+                        if theme::bolinha_check(ui, *paga, c.green).clicked() {
+                            app.alternar_pago(acao);
+                        }
+                    });
                     ui.add_space(2.0);
                     // Nome truncado ("…") para nunca invadir o valor alinhado à direita;
                     // pago fica mudo, como nas contas da casa.
@@ -350,18 +358,6 @@ fn card_pagar(ui: &mut egui::Ui, app: &mut MobileApp, c: &Cores) {
     });
 }
 
-/// Toque na bolinha de uma conta: na demo (ou quando a conta não tem ação gravável)
-/// inverte `paga` localmente, para a demonstração ficar viva; na sessão real chama
-/// `alternar_pago`, que grava via worker e recalcula a view-model.
-fn alternar_conta(app: &mut MobileApp, idx: usize, acao: &mock::Acao) {
-    if app.demo || matches!(acao, mock::Acao::Nenhuma) {
-        if let Some(conta) = app.dados.pagar.contas.get_mut(idx) {
-            conta.paga = !conta.paga;
-        }
-        return;
-    }
-    app.alternar_pago(acao);
-}
 
 /// Caixinha da tira: dia em cima, total curto embaixo; azul quando selecionada.
 /// Largura mínima de 56 px e cresce conforme o total, para nada ficar cortado.

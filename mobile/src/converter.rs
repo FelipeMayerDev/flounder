@@ -1,9 +1,9 @@
-//! Converte o estado real (`flounder::model::Data`) na view-model das telas (`mock::Mes`).
+//! Converte o estado real (`flounder::model::Data`) na view-model das telas (`view_model::Mes`).
 //! Mesmas contas do desktop: `Data::summary` + rateio `shared_split` + faturas dos cartões.
 
 use flounder::connected::ConnectedCard;
 use flounder::model::{Category, Data, Kind, Month};
-use crate::mock::{self, ContaCasa, Cartao, DiaFluxo, Entrada};
+use crate::view_model::{self, ContaCasa, Cartao, DiaFluxo, Entrada};
 
 /// Categorias de consumo corrente ("Dia a dia" da repartição).
 const DIA_A_DIA: [Category; 9] = [
@@ -24,7 +24,7 @@ pub fn mes(
     month: Month,
     eu: usize,
     budgets: &[flounder::api::Budget],
-) -> mock::Mes {
+) -> view_model::Mes {
     let hoje = flounder::model::today();
     let s = data.summary(month, flounder::model::Mode::Couple);
 
@@ -40,26 +40,26 @@ pub fn mes(
         .map(|(_, v)| *v)
         .sum();
     let reparticao = vec![
-        mock::Reparte { label: "Sua parte da casa".into(), centavos: s.shared_part, pct: pct(s.shared_part), cor: egui::Color32::from_rgb(23, 61, 156) },
-        mock::Reparte { label: "Contas pessoais".into(), centavos: s.personal, pct: pct(s.personal), cor: egui::Color32::from_rgb(47, 108, 255) },
-        mock::Reparte { label: "Dia a dia".into(), centavos: dia_a_dia, pct: pct(dia_a_dia), cor: egui::Color32::from_rgb(143, 176, 255) },
-        mock::Reparte { label: "Sobra".into(), centavos: s.balance, pct: pct(s.balance), cor: egui::Color32::from_rgb(18, 183, 106) },
+        view_model::Reparte { label: "Sua parte da casa".into(), centavos: s.shared_part, pct: pct(s.shared_part), cor: egui::Color32::from_rgb(23, 61, 156) },
+        view_model::Reparte { label: "Contas pessoais".into(), centavos: s.personal, pct: pct(s.personal), cor: egui::Color32::from_rgb(47, 108, 255) },
+        view_model::Reparte { label: "Dia a dia".into(), centavos: dia_a_dia, pct: pct(dia_a_dia), cor: egui::Color32::from_rgb(143, 176, 255) },
+        view_model::Reparte { label: "Sobra".into(), centavos: s.balance, pct: pct(s.balance), cor: egui::Color32::from_rgb(18, 183, 106) },
     ];
 
     // Contas a pagar: bills do mês (entradas + faturas) agrupadas por dia, só as não pagas.
     let mut dias: Vec<(u8, u8, i64)> = Vec::new();
-    let mut contas: Vec<mock::ContaPagar> = Vec::new();
+    let mut contas: Vec<view_model::ContaPagar> = Vec::new();
     for bill in &s.bills {
         let acao = match &bill.target {
-            flounder::model::BillRef::Entry(id) => mock::Acao::Entrada(*id),
+            flounder::model::BillRef::Entry(id) => view_model::Acao::Entrada(*id),
             flounder::model::BillRef::Connected(i) => data
                 .connected_invoices
                 .get(*i)
-                .map(|inv| mock::Acao::Fatura { card: inv.card.clone(), due: format!("{:04}-{:02}-{:02}", inv.due.y, inv.due.m, inv.due.d) })
-                .unwrap_or(mock::Acao::Nenhuma),
-            _ => mock::Acao::Nenhuma,
+                .map(|inv| view_model::Acao::Fatura { card: inv.card.clone(), due: format!("{:04}-{:02}-{:02}", inv.due.y, inv.due.m, inv.due.d) })
+                .unwrap_or(view_model::Acao::Nenhuma),
+            _ => view_model::Acao::Nenhuma,
         };
-        contas.push(mock::ContaPagar {
+        contas.push(view_model::ContaPagar {
             dia: bill.date.d as u8,
             label: bill.label.clone(),
             total_cents: bill.amount,
@@ -79,7 +79,7 @@ pub fn mes(
     }
     dias.sort_by_key(|(d, _, _)| *d);
     contas.sort_by_key(|c| (c.dia, std::cmp::Reverse(c.total_cents)));
-    let pagar = mock::Pagar {
+    let pagar = view_model::Pagar {
         dia: dias.first().map(|(d, _, _)| *d).unwrap_or(1),
         total_cents: s.to_pay,
         contas,
@@ -94,12 +94,8 @@ pub fn mes(
         .unwrap_or(&[])
         .iter()
         .map(|c| {
-            let bill = c.bills.iter().find(|b| b.due.starts_with(&prefixo));
-            let vence_dia = bill
-                .and_then(|b| flounder::model::Date::iso(&b.due))
-                .or_else(|| c.due.as_deref().and_then(flounder::model::Date::iso))
-                .map(|d| d.d as u8)
-                .unwrap_or(1);
+            let bill = c.bills.iter().find(|b| b.currency == "BRL" && b.total.is_some() && b.due.starts_with(&prefixo));
+            let vencimento = c.due_for_month(month);
             let paga = bill.is_some_and(|b| b.paid);
             let aberta = bill.is_some_and(|b| !b.paid);
             let fechamento_dia = c.closing_day.filter(|d| (1..=31).contains(d)).map(|d| d as u8);
@@ -122,12 +118,13 @@ pub fn mes(
                 .map(|(m, total)| (m.short().to_lowercase(), total))
                 .collect();
             Cartao {
+                id: c.id.clone(),
                 banco: c.institution.clone(),
                 cor: egui::Color32::from_rgb(c.color[0], c.color[1], c.color[2]),
                 aberta,
                 fecha_dias,
                 fechamento_dia,
-                vence_dia,
+                vencimento,
                 fatura_label: if bill.is_some() { format!("Fatura de {mes_nome}") } else { "Saldo utilizado".into() },
                 total_cents: bill.and_then(|b| b.total).or(c.balance).unwrap_or(0),
                 compras,
@@ -140,18 +137,10 @@ pub fn mes(
             }
         })
         .collect();
-    let cartoes = mock::Cartoes {
-        total_faturas_cents: cards
+    let cartoes = view_model::Cartoes {
+        total_faturas_cents: connected_cards.unwrap_or(&[])
             .iter()
-            .map(|c| {
-                connected_cards
-                    .unwrap_or(&[])
-                    .iter()
-                    .find(|cc| cc.institution == c.banco)
-                    .and_then(|cc| cc.bills.iter().find(|b| b.due.starts_with(&prefixo)))
-                    .and_then(|b| b.total)
-                    .unwrap_or(0)
-            })
+            .filter_map(|c| c.bills.iter().find(|b| b.currency == "BRL" && b.total.is_some() && b.due.starts_with(&prefixo)).and_then(|b| b.total))
             .sum(),
         cards,
     };
@@ -172,7 +161,7 @@ pub fn mes(
         })
         .collect();
     casa_bills.sort_by_key(|b| (b.dia, std::cmp::Reverse(b.total_cents)));
-    let casa = mock::Casa {
+    let casa = view_model::Casa {
         total_contas: casa_bills.len() as u8,
         pendentes_qtd: casa_bills.iter().filter(|b| !b.paga).count() as u8,
         pendentes_total_cents: casa_bills.iter().filter(|b| !b.paga).map(|b| b.total_cents).sum(),
@@ -181,7 +170,7 @@ pub fn mes(
             .settlements
             .iter()
             .filter(|a| flounder::model::Month::of(a.date) == month)
-            .map(|a| mock::Acerto {
+            .map(|a| view_model::Acerto {
                 id: a.id.clone(),
                 de: a.from.idx(),
                 valor_cents: a.amount,
@@ -196,7 +185,7 @@ pub fn mes(
     // Fluxo por dia, com o nome do cartão resolvido pela instituição.
     let mut fluxo: Vec<DiaFluxo> = Vec::new();
     let mut entradas_do_mes: Vec<_> = data.in_month(month).collect::<Vec<_>>();
-    entradas_do_mes.sort_by_key(|e| e.date);
+    entradas_do_mes.sort_by_key(|e| std::cmp::Reverse(e.date));
     for e in entradas_do_mes {
         let centavos = if e.kind == Kind::Income { e.amount } else { -e.amount };
         let card = e
@@ -235,12 +224,19 @@ pub fn mes(
         .map(|(banco, d)| (banco.clone(), flounder::model::days_to_closing(d, hoje)))
         .find(|(_, dias)| *dias <= 3);
 
-    mock::Mes {
-        vazio: s.empty,
+    let reserva = (data.reserve_start != 0 || data.reserve_goal > 0 || !data.reserve_name.is_empty()
+        || data.entries.iter().any(|e| e.category == Category::Reserve && e.paid && Month::of(e.date) <= month))
+        .then(|| {
+            let nome = if data.reserve_name.is_empty() { "Reserva".into() } else { data.reserve_name.clone() };
+            (nome, s.reserve)
+        });
+    view_model::Mes {
+        reserva,
+        vazio: s.empty && s.bills.is_empty(),
         salario_cents: s.income,
         entradas_cents,
         saidas_cents,
-        saldo: mock::Saldo { centavos: s.balance, pct_livre: pct(s.balance) },
+        saldo: view_model::Saldo { centavos: s.balance, pct_livre: pct(s.balance) },
         reparticao,
         pagar,
         cartoes,

@@ -255,28 +255,28 @@ fn origin(url: &str) -> &str {
 }
 
 #[derive(serde::Deserialize)]
-struct Release {
-    tag_name: String,
+pub struct Release {
+    pub tag_name: String,
     #[serde(default)]
-    assets: Vec<Asset>,
+    pub assets: Vec<Asset>,
 }
 
 #[derive(Clone, serde::Deserialize)]
-struct Asset {
-    name: String,
+pub struct Asset {
+    pub name: String,
     #[serde(rename = "browser_download_url")]
-    url: String,
+    pub url: String,
     #[serde(default)]
-    size: u64,
+    pub size: u64,
 }
 
-fn latest(json: &str) -> Result<Release, String> {
+pub fn latest(json: &str) -> Result<Release, String> {
     serde_json::from_str(json).map_err(|_| "Resposta inesperada do GitHub ao verificar atualizações.".into())
 }
 
 /// true se `latest` é mais nova que `current` ("v" opcional; números por componente,
 /// componente que falta vale 0; algo que não é número não atualiza).
-fn newer(current: &str, latest: &str) -> bool {
+pub fn newer(current: &str, latest: &str) -> bool {
     let parse = |v: &str| -> Option<Vec<u64>> {
         v.trim_start_matches('v').split('.').map(|p| p.parse::<u64>().ok()).collect()
     };

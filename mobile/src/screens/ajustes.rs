@@ -1,19 +1,17 @@
 //! Folha de Ajustes (menu ☰): quem usa o celular, orçamentos por categoria, auditoria das
 //! ações do assistente, rotina do mês, sobre o app e fechar.
 
-use egui::{Align, Color32, Frame, Layout, Margin, Sense, Ui, Vec2};
+use egui::{Align, Color32, Layout, Ui, Vec2};
+#[cfg(not(target_os = "android"))]
+use egui::{Frame, Margin, Sense};
 use egui_phosphor::regular as icon;
 use flounder::backend;
 use flounder::widgets as w;
 use std::collections::BTreeMap;
 
 use crate::app::{MobileApp, fmt_money};
-use crate::mock::MEMBROS;
 use crate::screens::home::rotulo_categoria;
 use crate::theme::{self, Cores};
-
-/// Fallback quando o espelho real ainda não trouxe os nomes (demo).
-const MEMBRO_FALLBACK: [&str; 2] = ["Felipe", "Larissa"];
 
 /// Categorias que aceitam orçamento (despesas de consumo; chaves `Category::key`).
 const CATEGORIAS_ORCAMENTO: [&str; 11] = [
@@ -32,20 +30,13 @@ const CATEGORIAS_ORCAMENTO: [&str; 11] = [
 
 pub fn folha(ui: &mut Ui, app: &mut MobileApp) {
     let c = theme::cores();
+    let pronto = app.sessao.as_ref().is_some_and(|cx| cx.loaded);
     let eu = app.eu;
-    let nomes = nomes_membros(app);
-    // Falha do último toque de troca (memória do egui: sobrevive entre frames da folha).
-    let id_falha = egui::Id::new("ajustes_sem_token");
-    let mut falha: Option<String> = ui.ctx().data_mut(|d| d.get_temp::<Option<String>>(id_falha).unwrap_or(None));
-    // Troca pedida por toque; efetivada fora dos closures (precisa de &mut app).
-    let mut pedir: Option<(String, usize)> = None;
+    let nomes: [String; 2] = std::array::from_fn(|i| app.nome_membro(i).to_owned());
+    #[cfg(not(target_os = "android"))]
+    let mut pedir = None;
 
     ui.label(egui::RichText::new("Ajustes").font(w::bold(17.0)).color(c.ink));
-    ui.label(
-        egui::RichText::new("Quem usa este celular, orçamentos e o assistente.")
-            .font(w::regular(13.0))
-            .color(c.muted),
-    );
     ui.add_space(10.0);
 
     // As seções novas deixaram a folha comprida: rola quando passa da tela.
@@ -54,27 +45,31 @@ pub fn folha(ui: &mut Ui, app: &mut MobileApp) {
         .max_height(ui.ctx().content_rect().height() * 0.62)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            secao_quem(ui, eu, &nomes, &mut pedir, &mut falha, &c);
-            separador(ui);
-            secao_orcamentos(ui, app, &c);
-            separador(ui);
-            secao_acoes(ui, app, &c);
-            separador(ui);
-            secao_rotina(ui, app, &nomes, &c);
-            separador(ui);
+            #[cfg(target_os = "android")]
+            if let Some(android) = &app.android_app {
+                app.android_update.show(ui, android);
+                separador(ui);
+            }
+            if pronto {
+                #[cfg(not(target_os = "android"))]
+                { pedir = secao_quem(ui, eu, &nomes, &c); }
+                #[cfg(target_os = "android")]
+                w::caption(ui, format!("Conectado como {}", nomes[eu]));
+                separador(ui);
+                secao_orcamentos(ui, app, &c);
+                separador(ui);
+                secao_acoes(ui, app, &c);
+                separador(ui);
+                secao_rotina(ui, app, &nomes, &c);
+                separador(ui);
+            }
             secao_sobre(ui, &c);
         });
 
-    // Troca: na demonstração troca na hora; na sessão real precisa do token do membro
-    // neste dispositivo — sem ele, pede o código de pareamento.
-    if let Some((client, pos)) = pedir {
-        if app.trocar_membro(client) {
-            falha = None;
-        } else {
-            falha = Some(nomes[pos].clone());
-        }
+    #[cfg(not(target_os = "android"))]
+    if let Some(client) = pedir {
+        app.trocar_membro(client);
     }
-    ui.ctx().data_mut(|d| d.insert_temp(id_falha, falha.clone()));
 
     ui.add_space(8.0);
     if ui
@@ -96,23 +91,18 @@ fn separador(ui: &mut Ui) {
     ui.add_space(8.0);
 }
 
-/// "Quem é você?" — troca de membro, como antes. O toque vai no `pedir`; quem efetiva
-/// é a `folha`, fora dos closures (a troca precisa de `&mut app` inteiro).
-fn secao_quem(
-    ui: &mut Ui,
-    eu: usize,
-    nomes: &[String; 2],
-    pedir: &mut Option<(String, usize)>,
-    falha: &mut Option<String>,
-    c: &Cores,
-) {
+/// Identidade do dispositivo na janela de desenvolvimento.
+#[cfg(not(target_os = "android"))]
+fn secao_quem(ui: &mut Ui, eu: usize, nomes: &[String; 2], c: &Cores) -> Option<String> {
+    let mut pedir = None;
     ui.label(egui::RichText::new("Quem é você?").font(w::semibold(13.0)).color(c.ink));
     ui.add_space(6.0);
     for (client, pos) in [("client-1", 0usize), ("client-2", 1usize)] {
         let nome = &nomes[pos];
         let atual = pos == eu;
-        let (nome_membro, cor) = MEMBROS[pos];
-        let inicial = nome_membro.chars().next().unwrap();
+        let cor = theme::cor_membro(pos);
+        let inicial = nome.chars().next().unwrap();
+        let pode_trocar = !atual && backend::env_token(client).is_some();
         let resp = Frame::new()
             .fill(if atual { c.blue_soft } else { c.line })
             .corner_radius(12)
@@ -127,28 +117,20 @@ fn secao_quem(
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if atual {
                             theme::chip(ui, "este celular", c.blue, Color32::WHITE);
-                        } else {
+                        } else if pode_trocar {
                             ui.label(egui::RichText::new("Trocar").font(w::semibold(12.0)).color(c.blue));
                         }
                     });
                 });
             })
             .response
-            .interact(Sense::click());
-        if resp.clicked() && !atual {
-            *pedir = Some((client.to_owned(), pos));
+            .interact(if pode_trocar { Sense::click() } else { Sense::hover() });
+        if resp.clicked() && pode_trocar {
+            pedir = Some(client.to_owned());
         }
         ui.add_space(6.0);
     }
-    if let Some(nome) = falha {
-        ui.label(
-            egui::RichText::new(format!(
-                "Sem token de {nome} neste dispositivo — use o código de pareamento."
-            ))
-            .font(w::regular(12.0))
-            .color(c.red),
-        );
-    }
+    pedir
 }
 
 /// Orçamentos por categoria: limite mensal com campo de dinheiro e "Salvar"
@@ -251,7 +233,7 @@ fn secao_orcamentos(ui: &mut Ui, app: &mut MobileApp, c: &Cores) {
 fn secao_acoes(ui: &mut Ui, app: &mut MobileApp, c: &Cores) {
     ui.label(egui::RichText::new("Ações do assistente").font(w::semibold(13.0)).color(c.ink));
     ui.add_space(6.0);
-    if !app.demo && !app.acoes_pedidas {
+    if !app.acoes_pedidas {
         app.acoes_pedidas = true;
         app.consultar(backend::Cmd::AssistantActions);
         app.acoes = None;
@@ -280,27 +262,21 @@ fn secao_acoes(ui: &mut Ui, app: &mut MobileApp, c: &Cores) {
         Some(Err(erro)) => {
             ui.label(egui::RichText::new(erro.clone()).font(w::regular(12.0)).color(c.red));
         }
-        // Demo não tem backend; na sessão real, aguardando a primeira resposta.
-        None if app.demo => {
-            w::caption(ui, "O assistente ainda não agiu.");
-        }
         None => {
             w::caption(ui, format!("{} Buscando as ações…", icon::HOURGLASS));
         }
     }
-    if !app.demo {
-        ui.add_space(4.0);
-        if ui
-            .add_sized(
-                [110.0, 30.0],
-                egui::Button::new(egui::RichText::new("Atualizar").font(w::semibold(12.0)).color(c.ink))
-                    .fill(c.line)
-                    .corner_radius(10),
-            )
-            .clicked()
-        {
-            atualizar = true;
-        }
+    ui.add_space(4.0);
+    if ui
+        .add_sized(
+            [110.0, 30.0],
+            egui::Button::new(egui::RichText::new("Atualizar").font(w::semibold(12.0)).color(c.ink))
+                .fill(c.line)
+                .corner_radius(10),
+        )
+        .clicked()
+    {
+        atualizar = true;
     }
     if atualizar {
         app.acoes = None;
@@ -325,14 +301,13 @@ fn secao_rotina(ui: &mut Ui, app: &mut MobileApp, nomes: &[String; 2], c: &Cores
         format!("{} Fechar o mês", icon::CALENDAR_CHECK)
     };
     let clicou = !esperando
-        && !app.demo
         && ui
             .add_sized(
                 [ui.available_width(), 40.0],
                 egui::Button::new(
                     egui::RichText::new(rotulo)
                         .font(w::semibold(13.0))
-                        .color(if app.demo { c.muted } else { c.blue }),
+                        .color(c.blue),
                 )
                 .fill(c.blue_soft)
                 .corner_radius(12),
@@ -344,15 +319,12 @@ fn secao_rotina(ui: &mut Ui, app: &mut MobileApp, nomes: &[String; 2], c: &Cores
         // Mês vazio = o mês atual, decidido no backend.
         app.consultar(backend::Cmd::Routine(String::new()));
     }
-    if app.demo {
-        w::caption(ui, "A rotina roda no backend — só na sessão real.");
-    }
     match &app.rotina {
         Some(Ok(relatorio)) => relatorio_rotina(ui, relatorio, nomes, c),
         Some(Err(erro)) => {
             ui.label(egui::RichText::new(erro.clone()).font(w::regular(12.0)).color(c.red));
         }
-        None if esperando && !app.demo => {
+        None if esperando => {
             w::caption(ui, format!("{} Rodando a rotina no backend…", icon::HOURGLASS));
         }
         None => {}
@@ -414,7 +386,7 @@ fn relatorio_rotina(ui: &mut Ui, v: &serde_json::Value, nomes: &[String; 2], c: 
             ui.add_space(6.0);
         }
     }
-    // Acerto sugerido: "R$ X de {nome} para {outro}" (nomes do espelho, fallback do mock).
+    // Acerto sugerido: "R$ X de {nome} para {outro}".
     if let Some(a) = v.get("acerto_sugerido") {
         if a.is_null() {
             w::caption(ui, "Nenhum acerto sugerido este mês.");
@@ -488,6 +460,7 @@ fn secao_sobre(ui: &mut Ui, c: &Cores) {
                 .font(w::regular(13.0))
                 .color(c.muted),
         );
+        #[cfg(not(target_os = "android"))]
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
                 egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
@@ -496,16 +469,6 @@ fn secao_sobre(ui: &mut Ui, c: &Cores) {
             );
         });
     });
-}
-
-/// Nomes reais do espelho (`data.names`) com fallback para os membros do mock.
-fn nomes_membros(app: &MobileApp) -> [String; 2] {
-    let mut nomes = [String::new(), String::new()];
-    for (i, fallback) in MEMBRO_FALLBACK.iter().enumerate() {
-        let nome = app.data.names[i].trim();
-        nomes[i] = if nome.is_empty() { (*fallback).to_owned() } else { app.data.names[i].clone() };
-    }
-    nomes
 }
 
 /// "2026-11-14T17:30:00Z" → "14/11 17:30" (hora local do núcleo); fora do formato, o cru.

@@ -135,7 +135,7 @@ pub(super) async fn run_routine(
         .map(|(desc, recente, media)| json!({"desc": desc, "recent_cents": recente, "average_cents": media}))
         .collect();
 
-    // Copia o mês anterior (a mesma cópia do botão e da ferramenta) e lista as faturas do mês.
+    // Copia o mês anterior (a mesma cópia da ferramenta do assistente) e lista as faturas do mês.
     let (criados, _pulados) = tools::copiar_mes(db, user, mes).await?;
     let faturas: Vec<Value> = db
         .query(

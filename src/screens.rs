@@ -17,8 +17,6 @@ pub struct Flow {
     pub category: Option<Category>,
     pub origin: Option<Origin>,
     pub search: String,
-    /// Resultado do último "Copiar do mês anterior".
-    pub note: Option<String>,
 }
 
 impl Flow {
@@ -86,7 +84,7 @@ pub fn cash_flow(app: &mut App, ui: &mut Ui) {
     }
     breakdown.by_category.sort_by_key(|(_, v)| Reverse(*v));
 
-    let (mut copy, mut add, mut clear, mut open) = (false, false, false, None);
+    let (mut add, mut clear, mut open) = (false, false, None);
     w::card(ui, NORMAL, |ui| {
         w::title_with_art(ui, "Fluxo de caixa", Some(w::Art::Bars));
         ui.columns(3, |c| {
@@ -103,21 +101,11 @@ pub fn cash_flow(app: &mut App, ui: &mut Ui) {
             }
         });
         account_balances(app, ui);
-        ui.add_space(w::GROUP_GAP);
-        ui.horizontal_wrapped(|ui| {
-            let b = ui.add(egui::Button::new(format!("{} Copiar do mês anterior", icon::COPY)).min_size(vec2(0.0, 32.0)));
-            b.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Copiar do mês anterior"));
-            copy = b.on_hover_text("Traz os lançamentos manuais (sem cartão) do mês anterior, ainda não pagos.")
-                .clicked();
-            if let Some(note) = &app.flow.note {
-                w::caption(ui, note.as_str());
-            }
-        });
     });
 
     // Contas fixas que este mês ainda não tem: moradia, luz, gás… com o valor estimado
     // pela média das últimas contas. Um toque lança a conta real no mês.
-    if month >= Month::of(today()) {
+    if month > Month::of(today()) {
         let forecast: Vec<Recurring> = app.data.forecast(month, (!couple).then_some(me));
         if !forecast.is_empty() {
             let mut create = Vec::new();
@@ -167,7 +155,6 @@ pub fn cash_flow(app: &mut App, ui: &mut Ui) {
         if all.is_empty() {
             w::empty_note(ui, &format!("Nenhum lançamento em {}.", month.name().to_lowercase()));
             add = w::primary_button(ui, &format!("{} Adicionar lançamento", icon::PLUS)).clicked();
-            w::caption(ui, "Ou traga as contas fixas com \"Copiar do mês anterior\".");
             return;
         }
         if rows.is_empty() {
@@ -187,20 +174,8 @@ pub fn cash_flow(app: &mut App, ui: &mut Ui) {
         }
     });
 
-    if copy {
-        let ids = app.data.copy_previous(month, (!couple).then_some(me));
-        for &id in &ids {
-            app.push(id);
-        }
-        let prev = month.add(-1).name().to_lowercase();
-        app.flow.note = Some(match ids.len() {
-            0 => format!("Nada a copiar de {prev}: os lançamentos manuais já estão aqui."),
-            1 => format!("1 lançamento copiado de {prev}."),
-            n => format!("{n} lançamentos copiados de {prev}."),
-        });
-    }
     if clear {
-        app.flow = Flow { note: app.flow.note.take(), ..Default::default() };
+        app.flow = Flow::default();
     }
     if add {
         app.add();
@@ -843,8 +818,8 @@ pub fn reserve(app: &mut App, s: &Summary, ui: &mut Ui) {
         w::title_with_art(ui, &name, Some(w::Art::Pig));
         if goal <= 0 {
             w::text(ui, "Defina uma meta", w::bold(20.0), colors.text);
-            w::caption(ui, "Escolha quanto quer guardar (por exemplo, seis meses de despesas) e quanto já existe guardado. Os aportes são lançamentos pagos na categoria Reserva.");
-            if current > 0 {
+            w::caption(ui, "Escolha quanto quer guardar (por exemplo, seis meses de despesas) e quanto já existe guardado. Registre aportes e retiradas na categoria Reserva.");
+            if current != 0 {
                 w::caption(ui, format!("Guardado até agora: {}", money(current)));
             }
             ui.add_space(w::GROUP_GAP);
@@ -856,7 +831,7 @@ pub fn reserve(app: &mut App, s: &Summary, ui: &mut Ui) {
             w::caption(ui, if mode == Mode::Couple {
                 format!("Guardado pelo casal até {} de {}", month.name().to_lowercase(), month.y)
             } else {
-                format!("Saldo inicial + seus aportes até {} de {}", month.name().to_lowercase(), month.y)
+                format!("Saldo da reserva até {} de {}", month.name().to_lowercase(), month.y)
             });
             w::big_money(ui, current, 40.0, colors.text);
         });
@@ -886,8 +861,8 @@ pub fn reserve(app: &mut App, s: &Summary, ui: &mut Ui) {
                 w::caption(ui, format!("Média de {} por mês nos últimos 3 meses.", money(pace)));
             }
             None => {
-                w::text(ui, format!("{} Sem aportes recentes", icon::CLOCK), w::semibold(14.0), colors.muted);
-                w::caption(ui, "Nenhum aporte pago nos últimos 3 meses; a projeção aparece com o próximo.");
+                w::text(ui, format!("{} Sem crescimento recente", icon::CLOCK), w::semibold(14.0), colors.muted);
+                w::caption(ui, "A projeção aparece quando os aportes superam as retiradas nos últimos 3 meses.");
             }
         }
         ui.add_space(w::GROUP_GAP);

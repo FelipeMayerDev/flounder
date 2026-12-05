@@ -4,12 +4,12 @@
 
 use egui::{Align, Align2, Color32, Frame, Layout, Margin, Sense, Vec2};
 use egui_phosphor::regular as icon;
-use flounder::model::{Kind, Month};
+use flounder::model::{Date, Kind, Month};
 use flounder::widgets as w;
 
 use crate::app::MobileApp;
 use crate::converter;
-use crate::mock;
+use crate::view_model;
 use crate::theme::{self, Cores};
 
 pub fn show(ui: &mut egui::Ui, app: &mut MobileApp) {
@@ -49,7 +49,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut MobileApp) {
         }
     }
     if let Some((card, due)) = tocada {
-        app.alternar_pago(&mock::Acao::Fatura { card, due });
+        app.alternar_pago(&view_model::Acao::Fatura { card, due });
     }
     if let Some(card) = fecho {
         // Folha de ajuste do fechamento: começa com o dia atual do cartão conectado.
@@ -76,7 +76,7 @@ struct FaturaMes {
 struct Compra {
     dia: u8,
     desc: String,
-    /// Categoria (real) ou "dia N" (demonstração), miudinha ao lado da descrição.
+    /// Categoria da compra, ao lado da descrição.
     nota: String,
     centavos: i64,
 }
@@ -90,14 +90,14 @@ enum Toque {
 
 /// Campos do cartão copiados para fora do `app`, mais a fatura e as compras do mês.
 struct Linha {
-    /// Id do cartão conectado (None na demonstração): habilita o ajuste do fechamento.
+    /// Id do cartão conectado para ajustar o fechamento.
     id: Option<String>,
     banco: String,
     cor: Color32,
     aberta: bool,
     fecha_dias: u32,
     fechamento_dia: Option<u8>,
-    vence_dia: u8,
+    vencimento: Option<Date>,
     fatura_label: String,
     total_cents: i64,
     compras: u32,
@@ -114,8 +114,7 @@ struct Linha {
     compras_mes: Vec<Compra>,
 }
 
-/// Copia os cartões do mês com a fatura e as compras de cada um. O casamento com o
-/// cartão conectado é pela instituição (mesma chave usada no converter e no Fluxo).
+/// Copia os cartões do mês com a fatura e as compras de cada um.
 fn linhas(app: &MobileApp) -> Vec<Linha> {
     let month = Month { y: app.y, m: app.m as u32 };
     let prefixo = format!("{:04}-{:02}-", app.y, app.m);
@@ -127,12 +126,12 @@ fn linhas(app: &MobileApp) -> Vec<Linha> {
             let conectado = app
                 .connected_cards
                 .as_ref()
-                .and_then(|cs| cs.iter().find(|cc| cc.institution == cartao.banco));
+                .and_then(|cs| cs.iter().find(|cc| cc.id == cartao.id));
             // Fatura do mês: bill cujo vencimento cai no mês aberto (paid vem do espelho).
             let fatura = conectado.and_then(|cc| {
                 cc.bills
                     .iter()
-                    .find(|b| b.due.starts_with(&prefixo))
+                    .find(|b| b.currency == "BRL" && b.total.is_some() && b.due.starts_with(&prefixo))
                     .map(|b| FaturaMes { card: cc.id.clone(), due: b.due.clone(), paga: b.paid })
             });
             let compras_mes = match conectado {
@@ -152,27 +151,7 @@ fn linhas(app: &MobileApp) -> Vec<Linha> {
                     v.sort_by_key(|x| x.dia);
                     v
                 }
-                // Demonstração: as compras moram no fluxo do mock, ligadas pelo nome do banco.
-                None => {
-                    let mut v: Vec<Compra> = app
-                        .dados
-                        .fluxo
-                        .iter()
-                        .flat_map(|d| {
-                            d.entradas
-                                .iter()
-                                .filter(|e| e.card.as_deref() == Some(cartao.banco.as_str()))
-                                .map(|e| Compra {
-                                    dia: d.dia,
-                                    desc: e.desc.clone(),
-                                    nota: format!("dia {}", d.dia),
-                                    centavos: e.centavos,
-                                })
-                        })
-                        .collect();
-                    v.sort_by_key(|x| x.dia);
-                    v
-                }
+                None => Vec::new(),
             };
             Linha {
                 id: conectado.map(|cc| cc.id.clone()),
@@ -181,7 +160,7 @@ fn linhas(app: &MobileApp) -> Vec<Linha> {
                 aberta: cartao.aberta,
                 fecha_dias: cartao.fecha_dias,
                 fechamento_dia: cartao.fechamento_dia,
-                vence_dia: cartao.vence_dia,
+                vencimento: cartao.vencimento,
                 fatura_label: cartao.fatura_label.clone(),
                 total_cents: cartao.total_cents,
                 compras: cartao.compras,
@@ -241,9 +220,8 @@ fn item(ui: &mut egui::Ui, linha: &Linha, mes: Month, c: &Cores) -> Option<Toque
         });
         theme::money_inline(ui, linha.total_cents, 24.0, c.ink);
         ui.horizontal_wrapped(|ui| {
-            if linha.paga || linha.aberta {
-                let mes_abr = mes.name()[..3].to_lowercase();
-                ui.label(egui::RichText::new(format!("Vencimento: {} {mes_abr}", linha.vence_dia))
+            if let Some(vencimento) = linha.vencimento {
+                ui.label(egui::RichText::new(format!("Vencimento: {}", vencimento.short()))
                     .font(w::regular(12.0)).color(c.muted));
             }
             if let Some(id) = &linha.id {

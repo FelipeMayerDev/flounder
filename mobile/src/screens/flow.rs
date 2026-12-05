@@ -1,24 +1,16 @@
-//! Tela Fluxo: resumo do caixa do mês e os lançamentos dia a dia (toque abre a edição;
-//! "Copiar do mês anterior" repete os lançamentos manuais do mês passado).
+//! Tela Fluxo: resumo do caixa e lançamentos do mês.
 
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Sense, Vec2};
 use egui_phosphor::regular as icon;
 use flounder::widgets as w;
 
 use crate::app::MobileApp;
-use crate::mock::MEMBROS;
 use crate::screens::lancamento;
 use crate::theme;
 
 pub fn show(ui: &mut egui::Ui, app: &mut MobileApp) {
-    // Dias sempre em ordem crescente (o FAB já ordena, mas por garantia).
-    app.dados.fluxo.sort_by_key(|d| d.dia);
-
-    // Mês aberto sem nenhum lançamento: o botão de copiar continua à mão.
     if app.dados.fluxo.is_empty() {
         theme::vazio(ui, "🐟", "Nenhum lançamento neste mês.");
-        ui.add_space(12.0);
-        botao_copiar(ui, app);
         return;
     }
 
@@ -32,7 +24,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut MobileApp) {
     }
 }
 
-/// Cartão-resumo "Fluxo de caixa" do mês: entradas, saídas, saldo e o botão de copiar.
+/// Cartão-resumo com entradas, saídas e saldo do mês.
 /// Totais já vêm prontos (`converter::mes` via `model::cash_flow`), a mesma regra do desktop.
 fn resumo(ui: &mut egui::Ui, app: &mut MobileApp) {
     let c = theme::cores();
@@ -53,8 +45,6 @@ fn resumo(ui: &mut egui::Ui, app: &mut MobileApp) {
             coluna(&mut cols[1], "Saídas", saidas, c.red);
             coluna(&mut cols[2], "Saldo", saldo, c.blue);
         });
-        ui.add_space(12.0);
-        botao_copiar(ui, app);
     });
 }
 
@@ -66,26 +56,6 @@ fn coluna(ui: &mut egui::Ui, rotulo: &str, cents: i64, cor: Color32) {
         ui.add_space(3.0);
         theme::money(ui, cents, 15.0, cor);
     });
-}
-
-/// Pílula "Copiar do mês anterior": repete os lançamentos manuais do mês passado
-/// (como no desktop). Demonstração não grava nada: a pílula fica apagada.
-fn botao_copiar(ui: &mut egui::Ui, app: &mut MobileApp) {
-    let c = theme::cores();
-    let habilitado = !app.demo;
-    let resp = ui.add_sized(
-        [ui.available_width(), 38.0],
-        egui::Button::new(
-            egui::RichText::new(format!("{} Copiar do mês anterior", icon::COPY))
-                .font(w::semibold(12.5))
-                .color(if habilitado { c.blue } else { c.faint }),
-        )
-        .fill(if habilitado { c.blue_soft } else { c.line })
-        .corner_radius(255),
-    );
-    if habilitado && resp.clicked() {
-        app.copiar_mes_anterior();
-    }
 }
 
 /// Um cartão por dia; guarda os ids das linhas tocadas.
@@ -134,7 +104,8 @@ fn linha(ui: &mut egui::Ui, i: usize, j: usize, app: &MobileApp, editar: &mut Ve
     } else {
         (icon::ARROW_DOWN_LEFT, c.red, c.red_soft)
     };
-    let (nome, cor_membro) = MEMBROS[e.membro];
+    let nome = app.nome_membro(e.membro);
+    let cor_membro = theme::cor_membro(e.membro);
     let quem = if e.membro == app.eu { "Você" } else { nome };
     let inicial = nome.chars().next().unwrap_or('?').to_string();
 

@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::model::{Date, Month};
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Snapshot {
     pub cards: Vec<ConnectedCard>,
@@ -166,6 +168,19 @@ pub fn identify(connector: &Value, account: &Value) -> (String, [u8; 3]) {
 }
 
 impl ConnectedCard {
+    /// Vencimento da fatura emitida ou, sem fatura no mês, o dia do ciclo do cartão.
+    pub fn due_for_month(&self, month: Month) -> Option<Date> {
+        self.bills.iter()
+            .filter_map(|bill| {
+                let due = Date::iso(&bill.due)?;
+                (Month::of(due) == month).then_some((bill, due))
+            })
+            .min_by_key(|(bill, _)| bill.currency != "BRL" || bill.total.is_none())
+            .map(|(_, due)| due)
+            .or_else(|| self.due_day.filter(|day| (1..=31).contains(day)).map(|day| month.day(day)))
+            .or_else(|| self.due.as_deref().and_then(Date::iso))
+    }
+
     pub fn from_pluggy(
         item_id: &str,
         connector: &Value,

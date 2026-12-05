@@ -852,10 +852,10 @@ fn deleting_an_entry_confirms_removes_the_row_and_sends_the_command() {
 }
 
 #[test]
-fn cash_flow_lists_filters_and_copies_previous_month() {
+fn cash_flow_lists_and_filters_entries() {
     use flounder::app::Screen;
     let (state, entries) = rich_state();
-    let (mut hs, _replies, commands) = signed_in(state, entries, 1440.0, 1600.0);
+    let (mut hs, _replies, _commands) = signed_in(state, entries, 1440.0, 1600.0);
     hs.state_mut().mode = Mode::Couple;
     hs.state_mut().screen = Screen::CashFlow;
     hs.run();
@@ -894,28 +894,12 @@ fn cash_flow_lists_filters_and_copies_previous_month() {
     assert_eq!(hs.query_all_by_label_contains("Abrir Salário").count(), 1);
     assert!(hs.query_by_label_contains("Abrir Tarifa bancária").is_none());
     assert!(hs.query_by_label_contains("Bruno R$").is_none());
-    // Mês vazio: estado vazio e cópia do mês anterior (só manuais sem cartão, uma vez).
     hs.get_by_label("Casal").click();
-    // Janeiro tem a última parcela da viagem com os amigos; fevereiro é que está vazio.
     hs.state_mut().set_month(nov().add(3));
     hs.run();
     assert!(hs.query_by_label("Nenhum lançamento em fevereiro.").is_some());
     assert!(hs.query_by_label("Adicionar lançamento").is_some());
-    let jan = nov().add(2);
-    let expected = hs.state().data.in_month(jan).filter(|e| Origin::of(e) == Origin::Manual).count();
-    let _ = commands.try_iter().count();
-    hs.get_by_label("Copiar do mês anterior").click();
-    hs.run();
-    let note = if expected == 1 { "1 lançamento copiado de janeiro.".into() } else { format!("{expected} lançamentos copiados de janeiro.") };
-    assert!(hs.query_by_label(&note).is_some());
-    assert_eq!(commands.try_iter().filter(|c| matches!(c, Cmd::Entry(e) if e.id >= 1 << 31 && !e.paid)).count(), expected);
-    assert!(hs.state().data.in_month(nov().add(3)).all(|e| Origin::of(e) == Origin::Manual && !e.paid));
-    hs.get_by_label("Copiar do mês anterior").click();
-    hs.run();
-    assert!(hs.query_by_label_contains("Nada a copiar de janeiro").is_some());
-    hs.get_all_by_label_contains("Abrir Viagem com os amigos").next().unwrap().click();
-    hs.run();
-    assert!(hs.query_by_label("Editar lançamento").is_some());
+    assert!(hs.query_by_label("Copiar do mês anterior").is_none());
 }
 
 #[test]
@@ -1100,7 +1084,7 @@ fn reserve_screen_projects_the_goal_and_edits_it() {
     let (mut hs, _replies, _commands) = signed_in(state, vec![], 1024.0, 700.0);
     hs.state_mut().screen = Screen::Reserve;
     hs.run();
-    assert!(hs.query_by_label_contains("Sem aportes recentes").is_some());
+    assert!(hs.query_by_label_contains("Sem crescimento recente").is_some());
 }
 
 #[test]

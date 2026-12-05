@@ -721,7 +721,13 @@ fn build_snapshot(
     for r in rows {
         let m = month_of(&r.date);
         if r.kind == "income" {
-            *snap.income.entry((r.owner, m.clone())).or_default() += r.amount;
+            if r.category == "reserve" {
+                if r.paid {
+                    *snap.reserve.entry(m.clone()).or_default() -= r.amount;
+                }
+            } else {
+                *snap.income.entry((r.owner, m.clone())).or_default() += r.amount;
+            }
             continue;
         }
         *snap.expense.entry((r.owner, m.clone())).or_default() += r.amount;
@@ -730,9 +736,9 @@ fn build_snapshot(
             *snap.shared_cat.entry((r.owner, m.clone(), r.category.clone())).or_default() += r.amount;
         } else {
             *snap.personal.entry((r.owner, m.clone(), r.category.clone())).or_default() += r.amount;
-            if r.category == "reserve" && r.paid {
-                *snap.reserve.entry(m.clone()).or_default() += r.amount;
-            }
+        }
+        if r.category == "reserve" && r.paid {
+            *snap.reserve.entry(m.clone()).or_default() += r.amount;
         }
         if let Some((base, n, of)) = split_parcela(&r.desc) {
             snap.installments.push((base, n, of, r.amount, r.owner));

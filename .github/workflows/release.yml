@@ -49,8 +49,48 @@ jobs:
             dist/*.zip
             dist/*.exe
 
+  android:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Verifica se a assinatura Android está configurada
+        id: signing
+        env:
+          SIGNING_PEM: ${{ secrets.ANDROID_SIGNING_PEM }}
+        run: |
+          if [[ -n "$SIGNING_PEM" ]]; then
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
+          else
+            echo '::notice::Configure ANDROID_SIGNING_PEM para publicar os APKs.'
+          fi
+      - uses: actions/checkout@v4
+        if: steps.signing.outputs.enabled == 'true'
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.signing.outputs.enabled == 'true'
+      - uses: actions/setup-java@v4
+        if: steps.signing.outputs.enabled == 'true'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.signing.outputs.enabled == 'true'
+        with:
+          workspaces: mobile
+      - name: Instala o empacotador Android
+        if: steps.signing.outputs.enabled == 'true'
+        run: cargo install xbuild --version 0.2.0 --locked
+      - name: Gera os APKs assinados
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          X_PEM: ${{ secrets.ANDROID_SIGNING_PEM }}
+        run: scripts/package-android.sh
+      - uses: actions/upload-artifact@v4
+        if: steps.signing.outputs.enabled == 'true'
+        with:
+          name: pacotes-android
+          path: dist/*.apk
+
   release:
-    needs: [linux, windows]
+    needs: [linux, windows, android]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4

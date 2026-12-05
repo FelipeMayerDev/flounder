@@ -3,14 +3,16 @@
 
 use egui::{Align, Align2, Color32, Frame, Layout, Margin, Sense, Stroke, Ui, Vec2};
 use egui_phosphor::regular as icon;
+use flounder::model::{Category, Kind, Month, Recurring};
 use flounder::widgets as w;
 
-use crate::app::{Filtro, MobileApp};
-use crate::mock::MEMBROS;
+use crate::app::{Filtro, MobileApp, Sheet};
+use crate::screens::lancamento::{self, Folha};
+use crate::view_model::Acao;
 use crate::theme;
 
 pub fn show(ui: &mut Ui, app: &mut MobileApp) {
-    // Resumo recalculado pelas contas atuais (clique na bolinha mantém o mock coerente).
+    // Resumo recalculado pelas contas atuais.
     let qtd_pend = app.dados.casa.bills.iter().filter(|b| !b.paga).count() as u8;
     let total_pend: i64 = app.dados.casa.bills.iter().filter(|b| !b.paga).map(|b| b.total_cents).sum();
     let qtd_pagas = app.dados.casa.bills.iter().filter(|b| b.paga).count() as u8;
@@ -84,7 +86,102 @@ pub fn show(ui: &mut Ui, app: &mut MobileApp) {
         }
     });
 
+    let mes = Month { y: app.y, m: app.m.into() };
+    let previsoes = app.data.forecast(mes, None);
+    secao_recorrentes(ui, app, mes, Kind::Expense, &previsoes);
+    secao_recorrentes(ui, app, mes, Kind::Income, &previsoes);
     secao_acertos(ui, app);
+}
+
+fn secao_recorrentes(ui: &mut Ui, app: &mut MobileApp, mes: Month, tipo: Kind, previsoes: &[Recurring]) {
+    let c = theme::cores();
+    let despesa = tipo == Kind::Expense;
+    let (titulo, adicionar, vazio) = if despesa {
+        ("Contas fixas", "Nova conta fixa", "Nenhuma conta fixa neste mês.")
+    } else {
+        ("Recebimentos fixos", "Novo recebimento fixo", "Nenhum recebimento fixo neste mês.")
+    };
+    let mut novo = false;
+    let mut editar = None;
+    let mut prever = None;
+    let mut ir_para = None;
+
+    theme::card(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.label(egui::RichText::new(titulo).font(w::bold(16.0)).color(c.ink));
+        ui.add_space(6.0);
+        let mut entradas: Vec<_> = app.data.in_month(mes)
+            .filter(|e| e.recurring && e.kind == tipo && e.card.is_none() && e.connected.is_none())
+            .collect();
+        entradas.sort_by_key(|e| e.date);
+        for e in &entradas {
+            let status = match (despesa, e.paid) {
+                (true, true) => "Paga",
+                (false, true) => "Recebido",
+                _ => "Pendente",
+            };
+            let detalhe = format!("Dia {} · {} · {status}", e.date.d, app.nome_membro(e.owner.idx()));
+            if linha_recorrente(ui, &e.desc, &detalhe, e.amount, "Editar", &c) {
+                editar = Some(e.id);
+            }
+        }
+        let mut tem_previsao = false;
+        for previsao in previsoes.iter().filter(|p| p.kind == tipo) {
+            tem_previsao = true;
+            let dia = mes.day(previsao.day).d;
+            let detalhe = format!("Dia {dia} · {} · Previsto", app.nome_membro(previsao.owner.idx()));
+            if linha_recorrente(ui, &previsao.desc, &detalhe, previsao.estimate, "Lançar", &c) {
+                prever = Some(previsao.entry(mes));
+            }
+        }
+        if entradas.is_empty() && !tem_previsao {
+            w::caption(ui, vazio);
+            let proximo = app.data.entries.iter()
+                .filter(|e| e.recurring && e.kind == tipo && e.card.is_none() && e.connected.is_none())
+                .map(|e| Month::of(e.date))
+                .filter(|m| *m > mes)
+                .min();
+            if let Some(proximo) = proximo
+                && ui.link(format!("Ver {} {}", proximo.name(), proximo.y)).clicked()
+            {
+                ir_para = Some(proximo);
+            }
+        }
+        ui.add_space(6.0);
+        novo = ui.button(format!("{} {adicionar}", icon::PLUS)).clicked();
+    });
+
+    if let Some(id) = editar {
+        lancamento::folha_editar(app, id);
+    } else if let Some(entrada) = prever {
+        lancamento::folha_prevista(app, &entrada);
+    } else if let Some(destino) = ir_para {
+        app.andar_mes((destino.y - mes.y) * 12 + destino.m as i32 - mes.m as i32);
+    } else if novo {
+        app.sheet = Some(Sheet::Lancamento(Folha {
+            tipo_despesa: despesa,
+            categoria: (!despesa).then_some(Category::Salary),
+            shared: despesa,
+            recurring: true,
+            ..Default::default()
+        }));
+    }
+}
+
+fn linha_recorrente(ui: &mut Ui, nome: &str, detalhe: &str, valor: i64, acao: &str, c: &theme::Cores) -> bool {
+    let mut clicou = false;
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            clicou = ui.button(acao).on_hover_text(nome).clicked();
+            theme::money_inline(ui, valor, 13.0, c.ink);
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(nome).font(w::semibold(14.0)).color(c.ink)).truncate());
+                ui.add(egui::Label::new(egui::RichText::new(detalhe).font(w::regular(11.5)).color(c.muted)).truncate());
+            });
+        });
+    });
+    divisoria(ui);
+    clicou
 }
 
 // ─── Acertos ─────────────────────────────────────────────────────────────────────
@@ -125,7 +222,7 @@ fn secao_acertos(ui: &mut Ui, app: &mut MobileApp) {
         saldo_acumulado(ui, app.dados.casa.saldo_acerto, &nomes);
         ui.add_space(12.0);
 
-        // Adiantamentos registrados no mês aberto (o converter/mock já entrega só o mês).
+        // Adiantamentos registrados no mês aberto.
         let total = app.dados.casa.acertos.len();
         if total == 0 {
             if app.dados.casa.saldo_acerto != 0 {
@@ -288,8 +385,8 @@ fn linha_acerto(ui: &mut Ui, eu: usize, de: usize, valor: i64, dia: u8, mes: u8,
     let c = theme::cores();
     let nome = &nomes[de];
     let rotulo = if de == eu { "Você adiantou".to_owned() } else { format!("{nome} adiantou") };
-    let (nome_membro, cor) = MEMBROS[de];
-    let inicial = nome_membro.chars().next().unwrap();
+    let cor = theme::cor_membro(de);
+    let inicial = nome.chars().next().unwrap();
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
         theme::avatar(ui, rect.center(), 10.0, &inicial.to_string(), cor);
@@ -343,14 +440,8 @@ fn botao_registrar(ui: &mut Ui) -> bool {
         .clicked()
 }
 
-/// Nomes dos membros: espelho real (`data.names`) com fallback para os do mock (demo).
 fn nomes_membros(app: &MobileApp) -> [String; 2] {
-    let mut nomes = [String::new(), String::new()];
-    for i in 0..2 {
-        let nome = app.data.names[i].trim();
-        nomes[i] = if nome.is_empty() { MEMBROS[i].0.to_owned() } else { app.data.names[i].clone() };
-    }
-    nomes
+    std::array::from_fn(|i| app.nome_membro(i).to_owned())
 }
 
 // ─── Contas da casa (como antes) ─────────────────────────────────────────────────
@@ -391,13 +482,14 @@ fn segmentado(ui: &mut Ui, app: &mut MobileApp) {
 fn linha_conta(ui: &mut Ui, app: &mut MobileApp, idx: usize) {
     let c = theme::cores();
     // Copia os campos para soltar o empréstimo antes do possível clique.
-    let (nome, dia, total, aprox, pagador, parte, paga) = {
+    let (id, nome, dia, total, aprox, pagador, parte, paga) = {
         let b = &app.dados.casa.bills[idx];
-        (b.nome.clone(), b.dia, b.total_cents, b.aproximado, b.pagador, b.parte_cents, b.paga)
+        (b.id, b.nome.clone(), b.dia, b.total_cents, b.aproximado, b.pagador, b.parte_cents, b.paga)
     };
-    let (nome_membro, cor_pagador) = MEMBROS[pagador];
+    let nome_membro = app.nome_membro(pagador).to_owned();
+    let cor_pagador = theme::cor_membro(pagador);
     // Regra do "você": quem usa o celular vê o próprio nome como "Você".
-    let nome_pagador = if pagador == app.eu { "Você" } else { nome_membro };
+    let nome_pagador = if pagador == app.eu { "Você" } else { &nome_membro };
     let inicial = nome_membro.chars().next().unwrap();
 
     let altura_linha = 24.0;
@@ -408,18 +500,7 @@ fn linha_conta(ui: &mut Ui, app: &mut MobileApp, idx: usize) {
         // Bolinha de pago: clique alterna e o resumo recalcula no próximo frame.
         let resp = theme::bolinha_check(ui, paga, c.green);
         if resp.clicked() {
-            if app.demo {
-                app.dados.casa.bills[idx].paga = !app.dados.casa.bills[idx].paga;
-            } else {
-                // Real: inverte a entrada e grava via worker (mesmo fluxo do desktop).
-                let id = app.dados.casa.bills[idx].id;
-                let month = flounder::model::Month { y: app.y, m: app.m as u32 };
-                app.data.toggle(flounder::model::BillRef::Entry(id), month);
-                if let Some(e) = app.data.entry(id) {
-                    app.enviar(flounder::backend::Cmd::Entry(e.clone()));
-                }
-                app.atualizar_mes();
-            }
+            app.alternar_pago(&Acao::Entrada(id));
         }
         ui.add_space(6.0);
         ui.vertical(|ui| {

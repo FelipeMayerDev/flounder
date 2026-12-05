@@ -1185,7 +1185,10 @@ dependencies = [
  "egui-phosphor",
  "egui_kittest",
  "flounder",
+ "jni",
+ "serde",
  "serde_json",
+ "ureq",
  "winit",
 ]
 

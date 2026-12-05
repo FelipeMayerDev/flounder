@@ -3,7 +3,7 @@ use crate::connected::{ConnectedBill, ConnectedCard, cents, identify, iso_date};
 use tokio::sync::{MappedMutexGuard, MutexGuard};
 use tokio_postgres::{Client, NoTls, Row};
 
-const MIGRATIONS: [(i32, &str); 8] = [
+const MIGRATIONS: [(i32, &str); 9] = [
     (1, include_str!("../migrations/001_initial.sql")),
     (
         2,
@@ -24,6 +24,7 @@ const MIGRATIONS: [(i32, &str); 8] = [
         8,
         include_str!("../migrations/008_budgets_chat_actions.sql"),
     ),
+    (9, include_str!("../migrations/009_recurring_and_pix.sql")),
 ];
 pub(super) const HOUSEHOLD: &str = "(SELECT household_id FROM members WHERE client_user_id = $1)";
 pub(super) const ENTRY: &str = "e.id::text, e.description, e.amount_cents, to_char(e.entry_date, 'YYYY-MM-DD'), \
@@ -413,22 +414,25 @@ impl Backend {
                 .to_string();
                 let status = if t["status"] == "PENDING" { "PENDING" } else { "POSTED" };
                 let description = describe(t);
+                let pix_reference = pix_reference(t);
+                let debit = is_debit(kind, t, amount);
                 // ponytail: a linha é atualizada a cada importação, mas o lançamento não: mudança de
                 // valor de PENDING → POSTED com o mesmo id não chega ao lançamento (pode ter sido editado).
                 let Some(row) = tx
                     .query_opt(
                         "INSERT INTO bank_transactions(household_id, account_id, external_id, description, amount_cents,
-                             currency, transaction_date, status, credit_card_metadata, invoice_id, updated_at)
+                             currency, transaction_date, status, credit_card_metadata, invoice_id, updated_at, pix_reference, is_debit)
                          VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6, $7::text::date, $8, $9::text::jsonb,
-                             (SELECT id FROM card_invoices WHERE external_id = $10 AND household_id = $1::text::uuid), now())
+                             (SELECT id FROM card_invoices WHERE external_id = $10 AND household_id = $1::text::uuid), now(), $11, $12)
                          ON CONFLICT (external_id) DO UPDATE SET description = EXCLUDED.description,
                              amount_cents = EXCLUDED.amount_cents, currency = EXCLUDED.currency,
                              transaction_date = EXCLUDED.transaction_date, status = EXCLUDED.status,
                              credit_card_metadata = EXCLUDED.credit_card_metadata, invoice_id = EXCLUDED.invoice_id,
-                             updated_at = now()
+                             updated_at = now(), pix_reference = COALESCE(EXCLUDED.pix_reference, bank_transactions.pix_reference),
+                             is_debit = EXCLUDED.is_debit
                          WHERE bank_transactions.account_id = EXCLUDED.account_id
-                         RETURNING id::text, xmax = 0",
-                        &[&home, &account, &id, &description, &amount, &tx_currency, &date, &status, &metadata, &bill],
+                         RETURNING id::text, xmax = 0, suggested_category IS NULL",
+                        &[&home, &account, &id, &description, &amount, &tx_currency, &date, &status, &metadata, &bill, &pix_reference, &debit],
                     )
                     .await?
                 else {
@@ -440,7 +444,7 @@ impl Backend {
                 // Lançamento só nasce na primeira vez que a transação aparece: depois é do usuário
                 // (editado ou excluído, não volta). A categoria acompanha uma sugestão nova
                 // enquanto o usuário não a tiver trocado.
-                if !row.get::<_, bool>(1) {
+                if !row.get::<_, bool>(1) && !(entry_kind == "income" && category == "reserve" && row.get::<_, bool>(2)) {
                     tx.execute(
                         "WITH t AS (
                              UPDATE bank_transactions bt SET suggested_category = $2 FROM bank_transactions old
@@ -479,6 +483,29 @@ impl Backend {
             )
             .await?;
         }
+        // Com a mesma referência Pix, a transferência é a outra perna da cobrança.
+        // A referência é guardada para conciliar também contas sincronizadas separadamente.
+        tx.execute(
+            "WITH pairs AS (
+                SELECT b.id AS bank_id, c.id AS card_id
+                FROM bank_transactions b
+                JOIN bank_accounts ba ON ba.id = b.account_id AND ba.kind = 'BANK'
+                JOIN bank_transactions c ON c.household_id = b.household_id
+                    AND c.pix_reference = b.pix_reference AND c.currency = b.currency
+                JOIN bank_accounts ca ON ca.id = c.account_id AND ca.kind = 'CREDIT'
+                WHERE b.household_id = $1::text::uuid
+                    AND c.is_debit AND c.suggested_category IS NOT NULL AND abs(b.amount_cents) <= abs(c.amount_cents)
+                    AND abs(b.transaction_date - c.transaction_date) <= 3
+            ), unique_pairs AS (
+                SELECT bank_id, card_id FROM (
+                    SELECT *, count(*) OVER (PARTITION BY bank_id) AS banks,
+                              count(*) OVER (PARTITION BY card_id) AS cards FROM pairs
+                ) p WHERE banks = 1 AND cards = 1
+            )
+            DELETE FROM entries e USING bank_transactions b, unique_pairs p
+            WHERE b.id = p.bank_id AND e.id = b.entry_id",
+            &[&home],
+        ).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -579,17 +606,31 @@ fn describe(t: &Value) -> String {
     text
 }
 
-/// Regras de importação: `Some((kind, categoria))` vira lançamento; `None` só registra a transação.
-/// Categorias da Pluggy (`categoryId`): https://api.pluggy.ai/categories.
-fn classify(account_kind: &str, t: &Value, amount: i64) -> Option<(&'static str, &'static str)> {
-    let category = t["categoryId"].as_str().unwrap_or("");
-    // `type` independe do sinal (que no cartão é invertido: compra positiva, pagamento negativo).
-    let debit = match t["type"].as_str() {
+fn pix_reference(t: &Value) -> Option<&str> {
+    let payment = &t["paymentData"];
+    let reference = payment["referenceNumber"].as_str()?.trim();
+    let explicit_pix = payment["paymentMethod"] == "PIX" || t["operationType"] == "PIX";
+    let end_to_end_id = reference.len() == 32 && reference.starts_with('E')
+        && reference.as_bytes()[1..17].iter().all(u8::is_ascii_digit)
+        && reference.as_bytes()[17..].iter().all(u8::is_ascii_alphanumeric);
+    ((explicit_pix || end_to_end_id) && !reference.is_empty() && reference.len() <= 128)
+        .then_some(reference)
+}
+
+fn is_debit(account_kind: &str, t: &Value, amount: i64) -> bool {
+    // No cartão, compra positiva e pagamento negativo.
+    match t["type"].as_str() {
         Some("DEBIT") => true,
         Some("CREDIT") => false,
         _ if account_kind == "CREDIT" => amount > 0,
         _ => amount < 0,
-    };
+    }
+}
+
+/// Regras de importação: `Some((kind, categoria))` vira lançamento; `None` só registra a transação.
+fn classify(account_kind: &str, t: &Value, amount: i64) -> Option<(&'static str, &'static str)> {
+    let category = t["categoryId"].as_str().unwrap_or("");
+    let debit = is_debit(account_kind, t, amount);
     // Cartão: créditos são pagamento da fatura, estorno ou crédito contratado; não são renda.
     // ponytail: estorno não abate a compra original; o usuário edita ou exclui a compra.
     if account_kind == "CREDIT" && !debit {
@@ -601,14 +642,18 @@ fn classify(account_kind: &str, t: &Value, amount: i64) -> Option<(&'static str,
     if category == "05100000" || (category.starts_with("05") && description.contains("fatura")) {
         return None;
     }
+    if account_kind == "BANK" && !debit && t["operationType"] == "RESGATE_APLIC_FINANCEIRA" {
+        return Some(("income", "reserve"));
+    }
     // Transferência entre contas do mesmo titular.
     if category.starts_with("04") {
         return None;
     }
-    // Investimentos: só a aplicação vira "reserve"; resgate, rendimento e margem são ignorados.
-    // ponytail: resgates não abatem a reserva; o usuário registra a retirada se quiser.
     if category.starts_with("03") {
-        return (debit && category != "03050000" && category != "03060000").then_some(("expense", "reserve"));
+        if matches!(category, "03050000" | "03060000") || t["operationType"] == "RENDIMENTO_APLIC_FINANCEIRA" {
+            return None;
+        }
+        return Some((if debit { "expense" } else { "income" }, "reserve"));
     }
     if !debit {
         // Empréstimo ou financiamento recebido não é renda.
@@ -672,6 +717,45 @@ pub(super) fn entry(row: &Row) -> api::Entry {
 
 pub(super) const UTC: &str = r#"'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'"#;
 
+/// Gera os lançamentos do mês aberto uma vez por série, com o último valor informado.
+async fn materialize_recurring(db: &Client, user: Option<User>) -> Result<(), ApiError> {
+    db.execute(
+        &format!("WITH bounds AS (
+            SELECT date_trunc('month', now() AT TIME ZONE 'America/Sao_Paulo')::date AS month
+        ), latest AS (
+            SELECT DISTINCT ON (e.recurring_series) e.*
+            FROM entries e CROSS JOIN bounds b
+            WHERE ($1::text IS NULL OR e.household_id = {HOUSEHOLD})
+                AND e.recurring_series IS NOT NULL AND e.entry_date < b.month
+            ORDER BY e.recurring_series, e.entry_date DESC, e.id DESC
+        ), claimed AS (
+            INSERT INTO recurring_months (household_id, series_id, month)
+            SELECT e.household_id, e.recurring_series, b.month FROM latest e CROSS JOIN bounds b
+            WHERE e.recurring AND e.kind = 'expense' AND e.card_id IS NULL
+                AND NOT EXISTS (
+                    SELECT 1 FROM entries curr
+                    WHERE curr.household_id = e.household_id AND curr.entry_date >= b.month
+                        AND curr.entry_date < b.month + interval '1 month' AND curr.card_id IS NULL
+                        AND (curr.recurring_series = e.recurring_series OR (
+                            curr.owner_id = e.owner_id AND curr.kind = e.kind AND curr.shared = e.shared
+                            AND lower(trim(curr.description)) = lower(trim(e.description))
+                            AND NOT EXISTS (SELECT 1 FROM bank_transactions t WHERE t.entry_id = curr.id)
+                        ))
+                )
+            ON CONFLICT DO NOTHING
+            RETURNING series_id, month
+        )
+        INSERT INTO entries (household_id, owner_id, description, amount_cents, currency, entry_date,
+            kind, category_key, shared, paid, recurring, recurring_series, recurring_day)
+        SELECT e.household_id, e.owner_id, e.description, e.amount_cents, e.currency,
+            least(c.month + e.recurring_day - 1, (c.month + interval '1 month - 1 day')::date),
+            e.kind, e.category_key, e.shared, false, true, e.recurring_series, e.recurring_day
+        FROM latest e JOIN claimed c ON c.series_id = e.recurring_series"),
+        &[&user.map(|u| u.0)],
+    ).await?;
+    Ok(())
+}
+
 pub(super) async fn state(
     State(state): State<Arc<Backend>>,
     Extension(user): Extension<User>,
@@ -695,6 +779,7 @@ pub(super) async fn state(
         .find(|m| m.client == user.0)
         .ok_or_else(not_member)?
         .position;
+    materialize_recurring(&db, Some(user)).await?;
     let entries = db
         .query(
             &format!("SELECT {ENTRY} FROM entries e JOIN members m ON m.id = e.owner_id WHERE e.household_id = {HOUSEHOLD} ORDER BY e.entry_date, e.id"),
@@ -948,9 +1033,19 @@ pub(super) async fn save_entry(
     let row = db
         .query_one(
             &format!("WITH saved AS (
-                     INSERT INTO entries(household_id, owner_id, description, amount_cents, entry_date, kind, category_key, shared, paid, card_id, recurring)
-                     SELECT household_id, id, $3, $4, $5::text::date, $6, $7, $8, $9, $10::text::uuid, $11
-                     FROM members WHERE household_id = {HOUSEHOLD} AND position = $2
+                     INSERT INTO entries(household_id, owner_id, description, amount_cents, entry_date,
+                         kind, category_key, shared, paid, card_id, recurring, recurring_series, recurring_day)
+                     SELECT m.household_id, m.id, $3, $4, $5::text::date, $6, $7, $8, $9, $10::text::uuid, $11,
+                         CASE WHEN $11 AND $10::text IS NULL THEN COALESCE((
+                             SELECT prior.recurring_series FROM entries prior
+                             WHERE prior.household_id = m.household_id AND prior.owner_id = m.id
+                                 AND prior.recurring_series IS NOT NULL AND prior.kind = $6 AND prior.shared = $8
+                                 AND lower(trim(prior.description)) = lower(trim($3))
+                                 AND prior.entry_date < $5::text::date
+                             ORDER BY prior.entry_date DESC, prior.id DESC LIMIT 1
+                         ), gen_random_uuid()) END,
+                         CASE WHEN $11 THEN extract(day FROM $5::text::date)::integer END
+                     FROM members m WHERE m.household_id = {HOUSEHOLD} AND m.position = $2
                      RETURNING *)
                  SELECT {ENTRY} FROM saved e JOIN members m ON m.id = e.owner_id"),
             &[
@@ -978,7 +1073,12 @@ pub(super) async fn save_edited_entry(
         .query_opt(
             &format!("WITH saved AS (
                      UPDATE entries e SET owner_id = m.id, description = $4, amount_cents = $5, entry_date = $6::text::date,
-                         kind = $7, category_key = $8, shared = $9, paid = $10, card_id = $11::text::uuid, recurring = $12
+                         kind = $7, category_key = $8, shared = $9, paid = $10, card_id = $11::text::uuid, recurring = $12,
+                         recurring_series = COALESCE(e.recurring_series, CASE WHEN $12 AND $11::text IS NULL
+                             AND NOT EXISTS (SELECT 1 FROM bank_transactions t WHERE t.entry_id = e.id)
+                             THEN gen_random_uuid() END),
+                         recurring_day = CASE WHEN e.entry_date = $6::text::date AND e.recurring_day IS NOT NULL
+                             THEN e.recurring_day ELSE extract(day FROM $6::text::date)::integer END
                      FROM members m
                      WHERE e.id = $2::text::uuid AND e.household_id = {HOUSEHOLD}
                          AND m.household_id = e.household_id AND m.position = $3
@@ -1000,14 +1100,19 @@ pub(super) async fn remove_entry(db: &Client, user: User, id: &str) -> Result<()
         return Err(not_found());
     }
     let deleted = db
-        .execute(
-            &format!(
-                "DELETE FROM entries WHERE id = $2::text::uuid AND household_id = {HOUSEHOLD}"
-            ),
+        .query_opt(
+            &format!("WITH removed AS (
+                DELETE FROM entries WHERE id = $2::text::uuid AND household_id = {HOUSEHOLD}
+                RETURNING id, household_id, recurring_series, entry_date
+            ), skipped AS (
+                INSERT INTO recurring_months (household_id, series_id, month)
+                SELECT household_id, recurring_series, date_trunc('month', entry_date::timestamp)::date
+                FROM removed WHERE recurring_series IS NOT NULL ON CONFLICT DO NOTHING
+            ) SELECT id FROM removed"),
             &[&user.0, &id],
         )
         .await?;
-    if deleted == 0 {
+    if deleted.is_none() {
         return Err(not_found());
     }
     Ok(())
@@ -1175,19 +1280,25 @@ async fn sync_connections(state: &Backend, user: Option<&User>) -> Result<api::S
     Ok(result)
 }
 
-/// Em segundo plano: reimporta todas as conexões periodicamente, para as compras novas
-/// chegarem sozinhas (o desktop também sincroniza ao abrir e pelo botão "Atualizar contas").
+/// Gera as contas fixas e reimporta as conexões periodicamente em segundo plano.
 /// Falhas são só registradas no log; a próxima rodada tenta de novo.
 pub(super) fn spawn_sync_loop(state: Arc<Backend>) {
-    if !state.config.pluggy_configured() {
-        return;
-    }
     tokio::spawn(async move {
         let mut first = true;
         loop {
             // Primeira passada 5 minutos depois do boot; depois a cada 6 horas.
             tokio::time::sleep(if first { Duration::from_secs(5 * 60) } else { Duration::from_secs(6 * 3600) }).await;
             first = false;
+            let recurring = async {
+                let db = state.db().await?;
+                materialize_recurring(&db, None).await
+            }.await;
+            if let Err(error) = recurring {
+                eprintln!("Geração das contas fixas adiada ({}).", error.1);
+            }
+            if !state.config.pluggy_configured() {
+                continue;
+            }
             match sync_connections(&state, None).await {
                 Ok(result) if result.failed == 0 => {
                     println!("Sincronização automática: {} conexão(ões) atualizada(s).", result.synced)

@@ -210,6 +210,10 @@ pub fn linha_valor(ui: &mut Ui, legenda: &str, cents: i64, cor_valor: Color32, c
     });
 }
 
+pub fn cor_membro(pos: usize) -> Color32 {
+    [Color32::from_rgb(47, 108, 255), Color32::from_rgb(240, 68, 56)][pos]
+}
+
 /// Circulinho de checkbox (preenchido = paga).
 pub fn bolinha_check(ui: &mut Ui, marcada: bool, cor: Color32) -> Response {
     let c = cores();
